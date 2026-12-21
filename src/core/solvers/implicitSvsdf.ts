@@ -8,6 +8,7 @@ import {
   length,
   clamp,
   normalize,
+  rotateY,
 } from '../math/vec3';
 import {
   DEFAULT_DOOR_CONFIG,
