@@ -1,0 +1,30 @@
+import { DEFAULT_DOOR_CONFIG, type DoorGeometryConfig } from '../geometry/compositeDoorSdf';
+import type { ICollisionSolver3D, SolverId } from './solverInterface';
+import { DcdMeshBvhSolver } from './dcdMeshBvh';
+import { SdfLocalOptXpbdSolver } from './sdfLocalOptXpbd';
+import { CcdConservativeAdvSolver } from './ccdConservativeAdv';
+import { ImplicitSvsdfSolver } from './implicitSvsdf';
+
+export const SOLVER_IDS: readonly SolverId[] = Object.freeze([
+  'DCD_MESH_BVH',
+  'SDF_LOCAL_OPT_XPBD',
+  'CCD_CA_TOI',
+  'IMPLICIT_SVSDF',
+]);
+
+/** Builds a fresh, independent instance of the requested M1-M4 solver. */
+export function createSolver(
+  id: SolverId,
+  config: DoorGeometryConfig = DEFAULT_DOOR_CONFIG
+): ICollisionSolver3D {
+  switch (id) {
+    case 'DCD_MESH_BVH':
+      return new DcdMeshBvhSolver(config);
+    case 'SDF_LOCAL_OPT_XPBD':
+      return new SdfLocalOptXpbdSolver({ doorConfig: config });
+    case 'CCD_CA_TOI':
+      return new CcdConservativeAdvSolver(config);
+    case 'IMPLICIT_SVSDF':
+      return new ImplicitSvsdfSolver(config);
+  }
+}
