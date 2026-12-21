@@ -5,8 +5,9 @@ Requires **Node.js 20+** (Vitest pinned to v2 for Node 20 compatibility).
 
 ```bash
 npm install
-npm run test          # Runs all Phase 1 + Phase 2 Vitest unit tests
-npm run build         # TypeScript strict check (tsc --noEmit) + Vite build
+npm run dev           # Interactive 60 FPS WebGL2 split-screen & GLSL visualizer
+npm run test          # Runs all Phase 1 + Phase 2 + Phase 3 Vitest unit/integration tests
+npm run build         # TypeScript strict check (tsc --noEmit) + Vite production build
 ```
 
 ---
@@ -69,3 +70,36 @@ Each 60 Hz frame: (1) clients receive snapshots that arrived and reconcile, (2) 
 ### Known limitation (Phase 1 solver)
 
 Under `HARD_BLOCK`, `ImplicitSvsdfSolver` reports the angle of deepest penetration (θ* of the worst capsule point) as its TOI instead of the first-contact angle, so the door stops inside the player, the overlap is resolved, and the door creeps through over a few ticks. M1–M3 block correctly. This is kept visible as a `test.fails` in `tests/authoritativeServer.test.ts`.
+
+---
+
+## Phase 3
+
+Three.js split-screen rendering, custom WebGL2 (GLSL ES 3.00) shaders, method-specific debug overlays, and interactive UI/HUD live under `src/render/`, `src/ui/`, and `src/main.ts` with **zero edits to `src/core/`** (preserving headless determinism and all Phase 1–2 tests untouched).
+
+| Module | Path | Summary |
+| --- | --- | --- |
+| **SVSDF Raymarch Shader** | `src/render/shaders/svsdfRaymarch.frag` | GLSL ES 3.00 96-step Sphere Tracing on a `BackSide` proxy AABB with polar-pruned golden-section composite SVSDF, Perspective & Orthographic ray reconstruction (`uIsOrtho`, `uCamForward`), guarded normals/slabs, Fresnel/Blinn-Phong shading, and penetration heatmap |
+| **SDF Isolines Shader** | `src/render/shaders/sdfIsoline.frag` | GLSL ES 3.00 horizontal slice visualizer (static Composite SDF for M2 & swept Implicit SVSDF for M4), pre-discard `fwidth()` anti-aliased contours (`0.0, 0.10, 0.20, 0.35 m`), cell-centered GPU gradient ticks, and configurable `uSliceY` (default `1.02 m` lever handle height) |
+| **3D Scene & Rig Builder** | `src/render/sceneBuilder.ts` | Table 1 arena ($10 \times 10\text{ m}$), $Z=0$ wall & $1.00 \times 2.25\text{ m}$ doorway + lintel, `CompositeDoorRig` (leaf, hinge post, front/back lever handles under right-handed `Ry(theta)`), `ArticulatedCharacterRig` (19 joints, 10 capsules via `computeFK` + live `reachDoorHandle` DLS IK), translucent Server Truth ghosts, and complete geometry/material/light disposal |
+| **Method Debug Overlays** | `src/render/debugOverlays.ts` | Zero-GC pre-allocated `Float32Array` buffers & pooled markers for M1 (visited SAH-BVH internal/leaf AABBs + composite door wireframe + closest triangle normal), M2 (GPU isolines + `localOptPoints`), M3 (swept annular sector + TOI ghost leaf/marker + tangential slide vector), M4 (GPU 3D SVSDF + swept isolines + exit gradient ring), shared alert rings, and isolated read-only `PresentationDebugProbe` |
+| **Split-Screen Renderer** | `src/render/splitScreenRenderer.ts` | Scissor-based 3-viewport WebGL2 renderer sharing 1 static scene across Left 40% P1, Center 40% P2, and Right 20% Authoritative Server Truth (plus Bottom-Server and Full-Server Showcase layouts), Top-Down Orthographic & interactive 3D Orbit server cameras, optional $\alpha = 0.25$ client visual smoothing, smart shadow-map caching, `info.autoReset = false` multi-pass stats, and complete `dispose()` |
+| **Control Panel** | `src/ui/controlPanel.ts` | Collapsible drawer for M1–M4, tick rate (`10/20/30/60 Hz`), network presets & RTT sliders, door $\omega$, `PUSH_PLAYER`/`HARD_BLOCK`, cooldown, GPU visual $\rho$ preview, isoline slice height $Y$, layout & server camera switcher, playback, WebGL rebuild leak check, and Phase 4 Record/Replay callback seams |
+| **Live Telemetry HUD** | `src/ui/hudMetrics.ts` | Throttled ~12 Hz telemetry bar (FPS, frame-time mean/std, `renderer.info.memory` geometries/textures/programs/calls, door $\theta/\Delta\theta$, penetration, TOI, iterations, IK reach error, P1/P2 desync & max spike) + zero-allocation Canvas 2D sparklines |
+| **App Entry** | `src/main.ts`, `index.html` | Fixed-60Hz accumulator loop, closed-loop `AutoDemoInputProvider` + temporary Phase-3 `Phase3KeyboardProvider` behind a clean `InputProvider` seam for Phase 4, exact server-tick sweep capture, O(1) spike tracking, and `window.__doorSimApp` QA handle |
+
+### Controls & Hotkeys
+
+* **Method switch:** `1` (`DCD_MESH_BVH`), `2` (`SDF_LOCAL_OPT_XPBD`), `3` (`CCD_CA_TOI`), `4` (`IMPLICIT_SVSDF`).
+* **Visual toggles:** `G` (Server Ghost meshes), `V` (GLSL & method debug overlays), `C` (10-capsule collider wireframes).
+* **Playback:** `Space` (Pause / Resume), `.` (Step 1 server tick while paused).
+* **Server 3D Orbit:** Switch **Server Camera** to *3D Orbit*, then left-drag and scroll wheel inside the Server Truth viewport.
+* **Manual Keyboard Driver (Phase 3 test mode):** Switch **Driver** to *Keyboard* — P1 (`WASD` + `LeftShift` sprint + `E` interact), P2 (`Arrows` + `RightShift` sprint + `Enter` interact).
+
+### Phase 3 verification
+
+* **Shader & math parity (`tests/shaders.test.ts`):** Verifies GLSL ES 3.00 contracts, uniform control-flow safety (no `fwidth()` after `discard`), guarded normal/slab/atan math, exact `worldToHingeLocal` sign parity with `src/core/math/vec3.ts`, and 1:1 uniform binding (`tests/debugOverlays.test.ts`).
+* **Geometry, rigs & layout (`tests/sceneBuilder.test.ts`, `tests/splitScreenRenderer.test.ts`):** Verifies row-major `Mat3` quaternion conversion, front/back handle world coordinates under $R_y(\theta)$, DLS IK reach error `< 1 cm`, full geometry/material/light (shadow map) disposal, exact scissor viewport partitioning, and $\alpha = 0.25$ exponential visual smoothing.
+* **End-to-end integration & disposal (`tests/phase3Integration.test.ts`):** Runs 180 frames across all 4 solvers under asymmetric latency with zero `NaN`s, zero per-frame resource growth, and clean 5-cycle create/dispose verification.
+* **Phase 4 seams:** `src/input/{gamepadManager,keyboardFallback}.ts` and `src/core/simulation/{replayManager,syntheticScenarios}.ts` remain untouched placeholders ready to plug into `InputProvider` and `ControlPanelCallbacks`.
+
