@@ -312,9 +312,8 @@ export class SplitScreenRenderer {
     const initDpr = Math.min(window.devicePixelRatio || 1, 2);
     this.lastPixelRatio = initDpr;
     this.renderer.setPixelRatio(initDpr);
-    this.renderer.domElement.style.display = 'block';
-    this.renderer.domElement.style.width = '100%';
-    this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.cssText =
+      'position:absolute;inset:0;display:block;width:100%;height:100%;z-index:0;';
     if (getComputedStyle(this.container).position === 'static') {
       this.container.style.position = 'relative';
     }
