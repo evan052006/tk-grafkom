@@ -11,9 +11,11 @@
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
     "test:watch": "vitest",
-    "bench": "tsx scripts/runBatchBenchmark.ts",
+    "bench": "node --expose-gc --import tsx scripts/runBatchBenchmark.ts",
     "recordings": "tsx scripts/generateRecordings.ts",
-    "replay:verify": "tsx scripts/verifyReplay.ts"
+    "replay:verify": "tsx scripts/verifyReplay.ts",
+    "bench:quick": "node --expose-gc --import tsx scripts/runBatchBenchmark.ts --quick --out results/quick",
+    "plot": "python scripts/plot_results.py"
   },
   "keywords": [],
   "author": "",

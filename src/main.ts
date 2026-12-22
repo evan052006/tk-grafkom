@@ -42,6 +42,8 @@ import {
   type CoreScenarioId,
 } from './core/simulation/syntheticScenarios';
 import { LiveInputSampler } from './input/liveInput';
+import { toCsv, type CsvRow } from './core/telemetry/csvExporter';
+import { SOLVER_IDS } from './core/solvers/solverFactory';
 
 /**
  * Input seam: the Phase 3 auto-demo implements it; Phase 4 feeds the same
@@ -206,6 +208,16 @@ export interface DebugAppHandle {
   loadRecordingText: (json: string) => void;
   getLastRecording: () => InputRecording | null;
   getTraceDigest: () => ReturnType<ReplayTraceRecorder['digest']>;
+  /** Phase 5: frame_time_ms for M1-M4 (S1 replay); resolves with the rows and downloads frame_time.csv. */
+  benchmarkFrameTime: (secondsPerMethod?: number, download?: boolean) => Promise<CsvRow[]>;
+}
+
+function stats(values: number[]): { mean: number; std: number; p95: number } {
+  if (values.length === 0) return { mean: 0, std: 0, p95: 0 };
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const std = Math.sqrt(values.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, values.length - 1));
+  const sorted = [...values].sort((a, b) => a - b);
+  return { mean, std, p95: sorted[Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1)] };
 }
 
 declare global {
@@ -295,6 +307,9 @@ class DoorCollisionApp {
           .catch((e: unknown) => this.controlPanel.setStatus(`Load failed: ${String(e)}`, 'error'));
       },
       onExportRecording: () => this.exportSelectedRecording(),
+      onFrameTimeBench: () => {
+        void this.benchmarkFrameTime(5, true);
+      },
     });
     // Panel callbacks fire on user changes only; the input-mode select routes through
     // onVisualChange, so intercept mode switches there.
@@ -342,6 +357,7 @@ class DoorCollisionApp {
       loadRecordingText: (json) => this.loadRecordingText(json, 'devtools.json'),
       getLastRecording: () => this.lastRecording,
       getTraceDigest: () => this.trace.digest(),
+      benchmarkFrameTime: (sec = 5, download = true) => this.benchmarkFrameTime(sec, download),
     };
 
     this.lastRafMs = performance.now();
@@ -904,6 +920,74 @@ class DoorCollisionApp {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 5: frame_time_ms (browser-only metric of Table 2)
+  // -------------------------------------------------------------------------
+
+  private frameProbe: { raf: number[]; cpu: number[] } | null = null;
+  private frameBenchRunning = false;
+
+  /**
+   * Replays S1 with M1..M4 for `secondsPerMethod` each and records, per
+   * rendered frame, the rAF interval and the CPU time of the whole render
+   * (3 viewports + GLSL sphere tracing + isolines + overlays). Results go to
+   * frame_time.csv, which scripts/plot_results.py picks up from results/.
+   */
+  private async benchmarkFrameTime(secondsPerMethod: number, download: boolean): Promise<CsvRow[]> {
+    if (this.frameBenchRunning) return [];
+    this.frameBenchRunning = true;
+    const rows: CsvRow[] = [];
+    const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    try {
+      if (this.recorder) this.stopRecording(false);
+      this.replaySourceId = 'S1_door_slam';
+      this.refreshReplaySources();
+      for (const solverId of SOLVER_IDS) {
+        this.state.solverId = solverId;
+        this.controlPanel.setState(this.state);
+        this.startReplay();
+        this.controlPanel.setStatus(`Frame-time bench: ${SOLVER_SHORT[solverId]} (${secondsPerMethod} s)…`, 'replay');
+        await wait(500); // let shaders compile / caches warm before sampling
+        this.frameProbe = { raf: [], cpu: [] };
+        await wait(secondsPerMethod * 1000);
+        const probe = this.frameProbe;
+        this.frameProbe = null;
+        const raf = stats(probe.raf);
+        const cpu = stats(probe.cpu);
+        const mem = this.renderer.getMemoryStats();
+        rows.push({
+          method: solverId,
+          method_short: SOLVER_SHORT[solverId],
+          layout: this.state.layoutMode,
+          overlays: this.state.showDebugOverlay,
+          viewport_w: this.container.clientWidth,
+          viewport_h: this.container.clientHeight,
+          frames: probe.raf.length,
+          frame_time_ms: raf.mean,
+          frame_time_std_ms: raf.std,
+          frame_time_p95_ms: raf.p95,
+          render_cpu_ms: cpu.mean,
+          render_cpu_std_ms: cpu.std,
+          render_cpu_p95_ms: cpu.p95,
+          fps: raf.mean > 0 ? 1000 / raf.mean : 0,
+          webgl_geometries: mem.geometries,
+          webgl_textures: mem.textures,
+          webgl_programs: mem.programs,
+        });
+      }
+      if (download) downloadText('frame_time.csv', toCsv(rows));
+      this.controlPanel.setStatus(
+        'Frame-time bench done → frame_time.csv\n' +
+          rows.map((r) => `${r.method_short}: ${(r.frame_time_ms as number).toFixed(2)} ms (render ${(r.render_cpu_ms as number).toFixed(2)} ms)`).join('\n'),
+        'ok'
+      );
+    } finally {
+      this.frameProbe = null;
+      this.frameBenchRunning = false;
+    }
+    return rows;
+  }
+
   private loop(nowMs: number): void {
     const rawDtMs = Math.max(0.5, nowMs - this.lastRafMs);
     this.lastRafMs = nowMs;
@@ -923,7 +1007,12 @@ class DoorCollisionApp {
     }
 
     this.refreshPhase4Status(clampedDtSec);
+    const renderStart = performance.now();
     this.renderFrame(rawDtMs, nowMs);
+    if (this.frameProbe) {
+      this.frameProbe.raf.push(rawDtMs);
+      this.frameProbe.cpu.push(performance.now() - renderStart);
+    }
     this.rafId = requestAnimationFrame((t) => this.loop(t));
   }
 

@@ -1,2 +1,6 @@
 node_modules/
 dist/
+# Phase 5: large per-tick log and smoke-test output (regenerate with npm run bench / bench:quick)
+results/tick_log.csv
+results/quick/
+__pycache__/

@@ -8,6 +8,7 @@ import {
 } from '../simulation/playerSim';
 import type { DoorStateName } from '../simulation/doorStateMachine';
 import type { InputPacket, Snapshot } from './protocol';
+import { DEFAULT_DOOR_CONFIG, type DoorGeometryConfig } from '../geometry/compositeDoorSdf';
 import { INPUT_RATE_HZ } from './authoritativeServer';
 
 /** epsilon_recon (Section 3.2): rollback when the root error exceeds 1 mm. */
@@ -70,6 +71,8 @@ export interface ClientConfig {
   blockingMode: BlockingMode;
   initialDoorAngle?: number;
   historySize?: number;
+  /** Must match the server's door geometry (default: Table 1, rho = 0.01 m). */
+  doorGeometry?: DoorGeometryConfig;
 }
 
 /**
@@ -89,6 +92,7 @@ export class ClientPredictor {
   readonly solver: ICollisionSolver3D;
   readonly blockingMode: BlockingMode;
   readonly inputDt = 1 / INPUT_RATE_HZ;
+  readonly doorGeometry: DoorGeometryConfig;
 
   state: PlayerState;
   seq = -1;
@@ -105,7 +109,8 @@ export class ClientPredictor {
 
   constructor(config: ClientConfig) {
     this.clientId = config.clientId;
-    this.solver = createSolver(config.solverId);
+    this.doorGeometry = config.doorGeometry ?? DEFAULT_DOOR_CONFIG;
+    this.solver = createSolver(config.solverId, this.doorGeometry);
     this.blockingMode = config.blockingMode;
     this.state = clonePlayerState(config.initialState);
     this.initialState = clonePlayerState(config.initialState);
@@ -119,6 +124,7 @@ export class ClientPredictor {
       doorAngle: this.doorView.angle,
       blockingMode: this.blockingMode,
       dt: this.inputDt,
+      doorConfig: this.doorGeometry,
     }).state;
   }
 

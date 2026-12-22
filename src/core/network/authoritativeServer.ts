@@ -18,6 +18,7 @@ import {
   proposeDoorAngle,
 } from '../simulation/doorStateMachine';
 import type { Packet } from './virtualNetwork';
+import { DEFAULT_DOOR_CONFIG, type DoorGeometryConfig } from '../geometry/compositeDoorSdf';
 import type { InputPacket, Snapshot } from './protocol';
 
 export type TickRateHz = 10 | 20 | 30 | 60;
@@ -30,6 +31,8 @@ export interface ServerConfig {
   door?: Partial<DoorParams>;
   initialPlayers: PlayerState[];
   initialDoorAngle?: number;
+  /** Door geometry for solvers and interaction (default: Table 1, rho = 0.01 m). */
+  doorGeometry?: DoorGeometryConfig;
 }
 
 export interface ServerTickEvents {
@@ -56,6 +59,7 @@ export class AuthoritativeServer {
   readonly solver: ICollisionSolver3D;
   readonly blockingMode: BlockingMode;
   readonly doorParams: DoorParams;
+  readonly doorGeometry: DoorGeometryConfig;
 
   readonly players: PlayerState[];
   readonly lastProcessedSeq: number[];
@@ -69,7 +73,8 @@ export class AuthoritativeServer {
   constructor(config: ServerConfig) {
     this.tickRateHz = config.tickRateHz;
     this.dtServer = 1 / config.tickRateHz;
-    this.solver = createSolver(config.solverId);
+    this.doorGeometry = config.doorGeometry ?? DEFAULT_DOOR_CONFIG;
+    this.solver = createSolver(config.solverId, this.doorGeometry);
     this.blockingMode = config.blockingMode;
     this.doorParams = { ...DEFAULT_DOOR_PARAMS, ...config.door };
     this.players = config.initialPlayers.map(clonePlayerState);
@@ -102,6 +107,7 @@ export class AuthoritativeServer {
         doorAngle: this.door.angle,
         blockingMode: this.blockingMode,
         dt: this.inputDt,
+        doorConfig: this.doorGeometry,
       });
       this.players[clientId] = res.state;
       this.ackStates[clientId] = clonePlayerState(res.state);
@@ -112,7 +118,7 @@ export class AuthoritativeServer {
       this.prevInteract[clientId] = input.interact;
       if (
         pressed &&
-        applyInteraction(this.door, clientId, res.state.pos, packet.arriveTimeMs, this.doorParams)
+        applyInteraction(this.door, clientId, res.state.pos, packet.arriveTimeMs, this.doorParams, this.doorGeometry)
       ) {
         events.acceptedInteractions.push({ clientId, seq, arriveTimeMs: packet.arriveTimeMs });
       }
@@ -129,7 +135,8 @@ export class AuthoritativeServer {
           angle,
           this.dtServer,
           this.solver,
-          this.blockingMode
+          this.blockingMode,
+          this.doorGeometry
         );
         events.doorContacts[i] = sweep.collision;
         if (sweep.collision?.collided) {

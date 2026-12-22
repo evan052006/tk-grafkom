@@ -5,6 +5,7 @@ import { ClientPredictor } from '../network/clientPredictor';
 import type { InputPacket, Snapshot } from '../network/protocol';
 import { type PlayerInput, type PlayerState, createPlayerState } from './playerSim';
 import type { DoorParams } from './doorStateMachine';
+import type { DoorGeometryConfig } from '../geometry/compositeDoorSdf';
 
 export interface SimConfig {
   tickRateHz: TickRateHz;
@@ -16,6 +17,8 @@ export interface SimConfig {
   initialPlayers: { x: number; z: number; yaw?: number }[];
   initialDoorAngle?: number;
   door?: Partial<DoorParams>;
+  /** Door geometry shared by server and clients (default: Table 1, rho = 0.01 m). */
+  doorGeometry?: DoorGeometryConfig;
 }
 
 export interface FrameRecord {
@@ -65,6 +68,7 @@ export class SimEngine {
       door: config.door,
       initialPlayers: initial,
       initialDoorAngle: config.initialDoorAngle,
+      doorGeometry: config.doorGeometry,
     });
     this.clients = initial.map(
       (s, i) =>
@@ -74,6 +78,7 @@ export class SimEngine {
           solverId: config.solverId,
           blockingMode: config.blockingMode,
           initialDoorAngle: config.initialDoorAngle,
+          doorGeometry: config.doorGeometry,
         })
     );
   }
@@ -189,6 +194,7 @@ export interface CrowdConfig {
   door?: Partial<DoorParams>;
   /** Grid pitch between cell origins in metres (default 10.5 m: 10 m arena + 0.5 m gap). */
   cellPitch?: number;
+  doorGeometry?: DoorGeometryConfig;
 }
 
 /**
@@ -226,6 +232,7 @@ export class CrowdSimEngine {
           door: config.door,
           initialPlayers: [createPlayerState(a.x, a.z, a.yaw ?? 0)],
           initialDoorAngle: config.initialDoorAngles?.[i] ?? 0,
+          doorGeometry: config.doorGeometry,
         })
     );
     this.pending = this.cells.map(() => []);

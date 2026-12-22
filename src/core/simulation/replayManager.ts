@@ -3,6 +3,7 @@ import { NEUTRAL_INPUT, type PlayerInput } from './playerSim';
 import { INPUT_RATE_HZ, type TickRateHz } from '../network/authoritativeServer';
 import type { LinkConfig, PacketTraceEvent } from '../network/virtualNetwork';
 import type { BlockingMode, SolverId } from '../solvers/solverInterface';
+import type { DoorGeometryConfig } from '../geometry/compositeDoorSdf';
 
 /**
  * Phase 4 — Input Recording & Deterministic Replay (Section 5.3, Listing 4).
@@ -341,6 +342,8 @@ export interface ReplayOverrides {
   links?: [LinkConfig, LinkConfig];
   doorOmegaDeg?: number;
   cooldownMs?: number;
+  /** Door geometry override (rho ablation); default Table 1 geometry. */
+  doorGeometry?: DoorGeometryConfig;
 }
 
 /** Effective nominal config of a recording (metadata.simConfig or the defaults). */
@@ -372,6 +375,7 @@ export function simConfigFromRecording(rec: InputRecording, overrides: ReplayOve
       omega: ((overrides.doorOmegaDeg ?? nominal.doorOmegaDeg) * Math.PI) / 180,
       cooldownMs: overrides.cooldownMs ?? nominal.cooldownMs,
     },
+    ...(overrides.doorGeometry ? { doorGeometry: overrides.doorGeometry } : {}),
   };
 }
 

@@ -75,6 +75,8 @@ export interface ControlPanelCallbacks {
   onReplaySourceChange?: (value: string) => void;
   onLoadRecordingFile?: (file: File) => void;
   onExportRecording?: () => void;
+  /** Phase 5: measure frame_time_ms for M1-M4 in the browser. */
+  onFrameTimeBench?: () => void;
 }
 
 const SOLVER_LABELS: Record<SolverId, string> = {
@@ -456,6 +458,12 @@ export class ControlPanel {
       if (!callbacks.onExportRecording) exportBtn.disabled = true;
       ioRow.append(loadBtn, exportBtn, fileInput);
       this.bodyEl.appendChild(ioRow);
+    }
+
+    if (callbacks.onFrameTimeBench) {
+      const benchBtn = this.makeButton('Frame-time bench (M1–M4)', () => callbacks.onFrameTimeBench?.());
+      benchBtn.title = 'Replays S1 with each method for 5 s and downloads frame_time.csv (Table 2 frame_time_ms)';
+      this.bodyEl.appendChild(benchBtn);
     }
 
     if (callbacks.onToggleRecord || callbacks.onToggleReplay) {

@@ -10,6 +10,9 @@ npm run test          # Runs all Phase 1-4 Vitest unit/integration tests
 npm run build         # TypeScript strict check (tsc --noEmit) + Vite production build
 npm run recordings    # Regenerates recordings/S1..S5 synthetic JSON (deterministic, no-op if unchanged)
 npm run replay:verify # Replays recordings/*.json (or given files) through M1-M4, checks identical input + jitter traces
+npm run bench         # Phase 5: 336-run headless benchmark (+ variants / rho ablation) -> results/*.csv
+npm run bench:quick   # Phase 5 smoke test (K = 20) -> results/quick/
+npm run plot          # Phase 5: figures + Table 1 + statistics from results/summary_benchmark.csv (Python 3)
 ```
 
 ---
@@ -137,4 +140,43 @@ Dual gamepad input, keyboard fallback, the 60 Hz JSON recorder, deterministic re
 * **S1–S5 (`tests/phase4Replay.test.ts`):** all 7 recordings, the S1/S3 variants, and an S2 run on the *High* network at 30 Hz keep identical input and jitter traces across M1–M4. S1, S2 and S4 produce door contacts with every method, and in S2 P1 actually sprints through the doorway.
 * **Schema & input (`tests/replayManager.test.ts`, `tests/gamepadInput.test.ts`, `tests/syntheticScenarios.test.ts`):** Listing 4 validation and rejection cases, bit-exact round trips, deadzone and slot assignment, button mapping, keyboard fallback, scenario specifications (positions, Δt < 50 ms, 6 m/s, 15° start, S5 = S1–S3 at 20 Hz asymmetric), and S6 determinism.
 * **CLI:** `npm run replay:verify` replays every file in `recordings/`. Pass your own take with `npm run replay:verify -- recordings/live_xxx.json`.
+
+---
+
+## Phase 5
+
+Telemetry pipeline, the headless batch runner (336 runs), and plotting/statistics for the ACM report. The deterministic metrics live in `src/core/telemetry/` (pure TS, no DOM). Machine-dependent measurements (time, memory) live in the Node runner under `scripts/`.
+
+| Module | Path | Summary |
+| --- | --- | --- |
+| **Metrics Collector** | `src/core/telemetry/metricsCollector.ts` | Computes every Table 2 metric from the authoritative state, measured against **ground truth that is independent of the solvers**. Ground-truth penetration uses the exact composite SDF (17-sample + golden-section minimum along each bone capsule). The **tunneling detector** checks whether the centre-of-mass segment crosses the leaf in the rotating hinge frame, i.e. passes through the door rather than around its free end (Section 7.3 #6). The ideal HARD_BLOCK stop angle is the first-contact bisection. `stuck` uses \|u\| > 0.5 held for ≥ 0.5 s with < 2 cm of movement, within 1.5 m of the doorway. Also covered: jerk during contact, IK reach error (only when the handle is within arm reach; presses from farther away are counted in `ik_unreachable`), position and angle desync, and correction spikes. Samples can be merged, so S5 = S5a + S5b + S5c pooled. |
+| **CSV Exporter** | `src/core/telemetry/csvExporter.ts` | Strict RFC 4180 writer: a NaN, Infinity or missing value **throws**, which guarantees a CSV without NaN. Includes `CsvStream` for large logs and `parseCsv`. |
+| **Batch Runner** | `scripts/runBatchBenchmark.ts`, `scripts/bench/benchmark.ts` | Runs the 4 methods × 4 ticks (60/30/20/10 Hz) × 4 networks (LAN/Low/High/Asymmetric) × S1–S5 matrix (320 runs) plus S6 with N ∈ {1, 10, 50, 200} (16 runs), **336 runs** in total. It also runs 20 variant runs (S1 ω 180/360 × PUSH/HARD, S3 cooldown 0 ms), 12 ρ-ablation runs (S4, ρ ∈ {0, 0.01, 0.03}), and 16 **RQ1 stress** runs (S1 at ω = 360°/s × 60/30/20/10 Hz). `solve()` time is measured with `process.hrtime.bigint()` and **K = 1000** repetitions per sampled call (16 calls per run, stratified contact/free and re-weighted). Memory: retained heap measured with `--expose-gc`, plus the structural estimate (M1: triangles + BVH) and allocation per tick. S6 measures wall and solve time per tick for N door cells. |
+| **Plotting & stats** | `scripts/plot_results.py` (`scripts/requirements.txt`) | Produces Fig. 3 (tick-rate degradation + latency resilience), Fig. 4 (S6 scalability + ρ ablation), solve-time, HARD_BLOCK, penetration-heatmap and frame-time figures (PDF + PNG), Table 1 (`table1_metrics.tex`, booktabs, ready for `\input`), method overview with bootstrap 95% CIs, paired comparison against M4 over identical conditions, and `summary_stats.md`. |
+| **Door geometry plumbing** | `SimConfig.doorGeometry` → server, clients, solvers | Optional field that defaults to Table 1 (ρ = 0.01 m), so behaviour without it is unchanged. Needed for the ρ ablation. |
+| **frame_time_ms** | `src/main.ts` (*Frame-time bench* button / `__doorSimApp.benchmarkFrameTime()`) | A browser-only metric. Replays S1 with M1–M4 for 5 s each and downloads `frame_time.csv` (rAF interval + CPU time of the whole render pass, including GLSL). Put the file in `results/` and `npm run plot` will add `fig_frame_time`. |
+
+### Running it
+
+```bash
+npm run bench          # 384 runs, K = 1000: ~1 h on a 2-vCPU cloud VM (usually faster on a laptop)
+npm run plot           # needs Python 3 + pandas, numpy, matplotlib: pip install -r scripts/requirements.txt
+```
+
+Options: `npm run bench -- --groups core,s6 --filter S2 --repeats 1000 --samples 16 --no-tick-log --limit 10`.
+Outputs in `results/`: `summary_benchmark.csv` (one row per run), `tick_log.csv` (per server tick, git-ignored because it is large and regenerable), `run_manifest.json` (seed, K, CPU, Node version, run list), `figures/`, and tables.
+Deterministic columns (penetration, tunneling, desync, …) are identical on every machine. Only the timing and memory columns depend on hardware, so the numbers in the report should come from the run on the machine described in the report.
+
+### Phase 5 verification
+
+* **Detector & ground truth (`tests/metricsCollector.test.ts`):** the tunneling detector tells apart crossing the leaf, going around the free end, the open doorway, and the door sweeping through a standing character. Capsule clearance matches a brute-force 2000-sample minimum. The first-contact angle matches a dense scan. A deliberately *pass-through* solver is caught tunneling (S1), while the real solvers show 0 events. HARD_BLOCK errors are measured, and asymmetric latency increases desync.
+* **Runner & CSV (`tests/batchBenchmark.test.ts`):** the matrix is exactly 320 + 16 = 336 (plus 20 + 12 + 16) unique runs covering every combination. Replay, S6 and ablation runs produce finite, complete rows. The CSV writer rejects NaN/Inf.
+* **Plotting:** `plot_results.py` refuses a CSV that contains NaN/Inf and regenerates every figure and table from the CSV alone.
+
+### Observations worth discussing in the report
+
+* **Pinned between door and frame (Section 7.3 #1):** in S2 (and S5), all four methods show about the same ground-truth penetration (≈ 3.5 cm at 60 Hz, up to 14.6 cm at 20 Hz; see `fig_penetration_heatmap`) at the moment P1 is pinned between the closing leaf and the frame (x = 0.22 = 0.5 − 0.28). `resolveStaticWorld` runs after the solver and pushes the root back into the door. This is a solver-independent multi-collider effect, which makes it a good point for the Discussion section.
+* **RQ1 (tunneling):** the core matrix uses each scenario's nominal ω, and at those settings no method tunnels. Under the RQ1 extreme condition (`rq1_stress`, S1 at 10 Hz and 360°/s, so 36° per tick), the discrete baseline M1 tunnels in 25% of door attempts (3 events, 4.4 cm of penetration) and M2 in 3.3% (1 event), while M3 (CA-CCD) and M4 (SVSDF) record 0. That is the main result for Fig. 3a.
+* **Race condition under asymmetric latency (S3):** with P1 at 20 ms and P2 at 150 ms, P1's packets always arrive first, so the race winner changes and the door opens the other way. As a result there are no door pushes and desync drops to ≈ 0, whereas with symmetric High (150/150) the outcome matches LAN.
+* **HARD_BLOCK M4:** `angular_blocking_err` makes the M4 limitation documented in Phase 2 measurable (it stops at the angle of deepest penetration rather than first contact).
 
