@@ -74,9 +74,25 @@ export interface ClientLink<Up, Down> {
   downlink: DelayedChannel<Down>; // server -> client (snapshots)
 }
 
+/**
+ * One scheduled packet, as seen by an optional observer. Only timing and
+ * routing are reported (never the payload), so a tracer cannot influence the
+ * simulation and the trace is identical across M1-M4 for the same inputs.
+ */
+export interface PacketTraceEvent {
+  direction: 'up' | 'down';
+  clientId: number;
+  sendTimeMs: number;
+  arriveTimeMs: number;
+}
+
+export type PacketTracer = (event: PacketTraceEvent) => void;
+
 /** Per-client uplink/downlink queue pairs (Listing 1, IN-MEMORY VIRTUAL NETWORK SIMULATOR). */
 export class VirtualNetwork<Up, Down> {
   readonly links: ClientLink<Up, Down>[];
+  /** Optional read-only observer (Phase 4 jitter trace for deterministic replay). */
+  tracer: PacketTracer | null = null;
 
   constructor(perClient: LinkConfig[], seed: number) {
     this.links = perClient.map((cfg, i) => ({
@@ -86,11 +102,15 @@ export class VirtualNetwork<Up, Down> {
   }
 
   sendToServer(clientId: number, nowMs: number, payload: Up): number {
-    return this.links[clientId].uplink.send(nowMs, payload);
+    const arrive = this.links[clientId].uplink.send(nowMs, payload);
+    this.tracer?.({ direction: 'up', clientId, sendTimeMs: nowMs, arriveTimeMs: arrive });
+    return arrive;
   }
 
   sendToClient(clientId: number, nowMs: number, payload: Down): number {
-    return this.links[clientId].downlink.send(nowMs, payload);
+    const arrive = this.links[clientId].downlink.send(nowMs, payload);
+    this.tracer?.({ direction: 'down', clientId, sendTimeMs: nowMs, arriveTimeMs: arrive });
+    return arrive;
   }
 
   /**

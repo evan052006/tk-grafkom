@@ -6,8 +6,10 @@ Requires **Node.js 20+** (Vitest pinned to v2 for Node 20 compatibility).
 ```bash
 npm install
 npm run dev           # Interactive 60 FPS WebGL2 split-screen & GLSL visualizer
-npm run test          # Runs all Phase 1 + Phase 2 + Phase 3 Vitest unit/integration tests
+npm run test          # Runs all Phase 1-4 Vitest unit/integration tests
 npm run build         # TypeScript strict check (tsc --noEmit) + Vite production build
+npm run recordings    # Regenerates recordings/S1..S5 synthetic JSON (deterministic, no-op if unchanged)
+npm run replay:verify # Replays recordings/*.json (or given files) through M1-M4, checks identical input + jitter traces
 ```
 
 ---
@@ -94,7 +96,7 @@ Three.js split-screen rendering, custom WebGL2 (GLSL ES 3.00) shaders, method-sp
 * **Visual toggles:** `G` (Server Ghost meshes), `V` (GLSL & method debug overlays), `C` (10-capsule collider wireframes).
 * **Playback:** `Space` (Pause / Resume), `.` (Step 1 server tick while paused).
 * **Server 3D Orbit:** Switch **Server Camera** to *3D Orbit*, then left-drag and scroll wheel inside the Server Truth viewport.
-* **Manual Keyboard Driver (Phase 3 test mode):** Switch **Driver** to *Keyboard* — P1 (`WASD` + `LeftShift` sprint + `E` interact), P2 (`Arrows` + `RightShift` sprint + `Enter` interact).
+* **Manual Driver:** superseded in Phase 4 by **Driver → Live: 2 Gamepads + Keyboard** (see Phase 4 below).
 
 ### Phase 3 verification
 
@@ -102,4 +104,37 @@ Three.js split-screen rendering, custom WebGL2 (GLSL ES 3.00) shaders, method-sp
 * **Geometry, rigs & layout (`tests/sceneBuilder.test.ts`, `tests/splitScreenRenderer.test.ts`):** Verifies row-major `Mat3` quaternion conversion, front/back handle world coordinates under $R_y(\theta)$, DLS IK reach error `< 1 cm`, full geometry/material/light (shadow map) disposal, exact scissor viewport partitioning, and $\alpha = 0.25$ exponential visual smoothing.
 * **End-to-end integration & disposal (`tests/phase3Integration.test.ts`):** Runs 180 frames across all 4 solvers under asymmetric latency with zero `NaN`s, zero per-frame resource growth, and clean 5-cycle create/dispose verification.
 * **Phase 4 seams:** `src/input/{gamepadManager,keyboardFallback}.ts` and `src/core/simulation/{replayManager,syntheticScenarios}.ts` remain untouched placeholders ready to plug into `InputProvider` and `ControlPanelCallbacks`.
+
+---
+
+## Phase 4
+
+Dual gamepad input, keyboard fallback, the 60 Hz JSON recorder, deterministic replay, and the synthetic S1–S6 scenarios. Core modules stay in `src/core/` with no Three.js/DOM; browser-only code lives in `src/input/`, `src/ui/` and `src/main.ts`.
+
+| Module | Path | Summary |
+| --- | --- | --- |
+| **Dual Gamepad** | `src/input/gamepadManager.ts` | Polls `navigator.getGamepads()` once per 60 Hz frame (source is injectable, so it also runs in Node tests). The first connected pad drives P1 and the second drives P2. A slot keeps its pad until that pad disconnects. W3C *standard* mapping: Left Stick moves, `A/Cross` interacts, `RB/R1` sprints, `B/Circle` resets (rising edge). The 0.15 radial deadzone snaps to 0 but does not rescale, because `applyDeadzone()` in the core rescales once. |
+| **Keyboard Fallback** | `src/input/keyboardFallback.ts` | P1 `WASD` + `E` interact + `LeftShift` sprint. P2 `Arrows` + `Enter` interact + `RightCtrl` sprint (`RightShift` also works). Keys are tracked by `KeyboardEvent.code`, diagonals are normalised, and keys are cleared on window blur. |
+| **Live merge** | `src/input/liveInput.ts` | For each player, a moving stick takes priority over the keyboard and buttons are OR-ed. Movement is **camera-relative**: "up" moves into that player's own viewport (P1 looks toward +Z, P2 toward −Z). The output is sanitised, and the simulation and the recorder receive the same values. |
+| **Recorder & Replay** | `src/core/simulation/replayManager.ts` | Listing 4 JSON schema with strict validation. The schema adds optional `metadata.simConfig` (tick, blocking mode, ω, cooldown, per-client RTT/jitter, recording method) and `yaw`. `InputRecorder` records every frame. `ReplayInputSource` returns neutral input once the take ends. `serializeRecording` writes one frame per line and round-trips bit-exactly. `runReplay()` replays headless. `ReplayTraceRecorder` hashes the **input**, **jitter** and **state** traces. |
+| **Network trace hook** | `src/core/network/virtualNetwork.ts` | Optional, read-only `tracer` that reports (direction, client, t_send, t_arrive) for every packet and never the payload. It is additive: when it is not attached, nothing changes. |
+| **Synthetic S1–S5** | `src/core/simulation/syntheticScenarios.ts` | Open-loop scripts, so each input is a pure function of the frame index and identical for M1–M4. S1 door slam (variants: ω 180/360 × PUSH/HARD). S2 sprint crossing (10 Hz, 360°/s, door +90 → 0). S3 race (Δt = +33 / 0 / −17 ms; cooldown 150 / 0). S4 handle/tip grazing (door 15° → 75°). S5a/b/c repeat the S1–S3 patterns at 20 Hz with asymmetric latency (P1 20/5 ms, P2 150/20 ms). `NETWORK_CONDITIONS` holds the four Section 5.4 presets. |
+| **S6 Crowd** | `syntheticScenarios.ts` + `CrowdSimEngine` in `simEngine.ts` | `createCrowdScenario(N)` for N ∈ {1, 10, 50, 200} builds a seeded Mulberry32 plan for each agent (approach, interact, cross, pause, cross back). `CrowdSimEngine` lays the N door cells out on a 10.5 m grid. Each cell runs its own `AuthoritativeServer`, so the door/IK/solver physics are identical to S1–S5. |
+| **Recordings** | `recordings/*.json` | The 7 synthetic takes (seed `421337`), regenerated by `npm run recordings`. A test checks that the files on disk match the generator. |
+| **Scripts** | `scripts/generateRecordings.ts`, `scripts/verifyReplay.ts` | Generate the recordings, and run the replay check for M1–M4 (prints the digest table and exits with code 1 on any mismatch). |
+
+### Controls (Phase 4)
+
+* **Driver:** `Auto-Demo`, `Live: 2 Gamepads + Keyboard`, or `Replay JSON`. Plugging in the first gamepad while Auto-Demo is running switches the driver to Live.
+* **`R` — Record:** resets the sim and starts a take at frame 0. Pressing `R` again stops the take, downloads `live_<timestamp>.json`, and makes it the replay source. Any reset or config change during a take restarts the take, so a recording never mixes configurations.
+* **`P` — Replay:** plays the selected **Replay Source** (last live take, S1–S5c, or a file loaded with *Load JSON…*). It applies the recording's nominal tick, network, ω, blocking mode and cooldown to the panel. When the take ends, the sim freezes on the last frame. Press `1`–`4` to replay the same take with another method. **Export JSON** downloads the selected source.
+* **Gamepad `B/Circle`:** in Live mode, resets both players to their start positions.
+* **Trace digests** (bottom of the panel): `input #`, `jitter #` and `state #`. For the same recording, `input` and `jitter` must stay identical across M1–M4, and only `state` may differ.
+
+### Phase 4 verification
+
+* **2 pads → JSON → M1–M4 (`tests/phase4Replay.test.ts`):** an emulated two-gamepad session (noisy analog sticks, A/RB presses) goes through the real `GamepadManager → LiveInputSampler → SimEngine` path under asymmetric latency. It is recorded, serialised, parsed, and replayed with M1–M4. The input traces and jitter traces (every packet's t_send/t_arrive plus the server ack order) are **100% identical** across the four methods and match the live session. Replaying with the recording method reproduces the live `FrameRecord`s bit-for-bit, and every replay is deterministic from run to run.
+* **S1–S5 (`tests/phase4Replay.test.ts`):** all 7 recordings, the S1/S3 variants, and an S2 run on the *High* network at 30 Hz keep identical input and jitter traces across M1–M4. S1, S2 and S4 produce door contacts with every method, and in S2 P1 actually sprints through the doorway.
+* **Schema & input (`tests/replayManager.test.ts`, `tests/gamepadInput.test.ts`, `tests/syntheticScenarios.test.ts`):** Listing 4 validation and rejection cases, bit-exact round trips, deadzone and slot assignment, button mapping, keyboard fallback, scenario specifications (positions, Δt < 50 ms, 6 m/s, 15° start, S5 = S1–S3 at 20 Hz asymmetric), and S6 determinism.
+* **CLI:** `npm run replay:verify` replays every file in `recordings/`. Pass your own take with `npm run replay:verify -- recordings/live_xxx.json`.
 

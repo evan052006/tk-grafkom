@@ -15,13 +15,38 @@ import {
   type WebGLMemoryStats,
 } from './render/splitScreenRenderer';
 import { PresentationDebugProbe } from './render/debugOverlays';
-import { ControlPanel, type ControlState } from './ui/controlPanel';
+import {
+  ControlPanel,
+  NETWORK_PRESETS,
+  type ControlState,
+  type InputMode,
+  type ReplaySourceOption,
+} from './ui/controlPanel';
 import { HudMetrics } from './ui/hudMetrics';
+import {
+  InputRecorder,
+  RECORDING_FORMAT_VERSION,
+  ReplayInputSource,
+  ReplayTraceRecorder,
+  parseRecording,
+  recordingSimConfig,
+  sanitizeInput,
+  serializeRecording,
+  simConfigFromRecording,
+  type InputRecording,
+} from './core/simulation/replayManager';
+import {
+  CORE_SCENARIO_IDS,
+  generateScenario,
+  getScenario,
+  type CoreScenarioId,
+} from './core/simulation/syntheticScenarios';
+import { LiveInputSampler } from './input/liveInput';
 
 /**
- * Clean input seam so Phase 4 can drop in Dual Gamepad (`gamepadManager.ts`),
- * full Keyboard Fallback (`keyboardFallback.ts`), and JSON Replay (`replayManager.ts`)
- * without refactoring the Phase 3 render & UI shell.
+ * Input seam: the Phase 3 auto-demo implements it; Phase 4 feeds the same
+ * SimEngine.step() from Dual Gamepad + Keyboard (`src/input/liveInput.ts`) or
+ * from a JSON recording (`ReplayInputSource` in `replayManager.ts`).
  */
 export interface InputProvider {
   sample(frame: number, serverPlayers: readonly PlayerState[], doorAngle: number): [PlayerInput, PlayerInput];
@@ -106,56 +131,38 @@ class AutoDemoInputProvider implements InputProvider {
   }
 }
 
-/** Minimal Phase-3 test keyboard driver (P1: WASD+E+LShift, P2: Arrows+Enter+RShift). */
-class Phase3KeyboardProvider implements InputProvider {
-  private readonly keys = new Set<string>();
-  private readonly onKeyDown: (e: KeyboardEvent) => void;
-  private readonly onKeyUp: (e: KeyboardEvent) => void;
-  private readonly onBlur: () => void;
-
-  constructor() {
-    this.onKeyDown = (e) => this.keys.add(e.code);
-    this.onKeyUp = (e) => this.keys.delete(e.code);
-    this.onBlur = () => this.keys.clear();
-    window.addEventListener('keydown', this.onKeyDown);
-    window.addEventListener('keyup', this.onKeyUp);
-    window.addEventListener('blur', this.onBlur);
-  }
-
-  sample(): [PlayerInput, PlayerInput] {
-    const p1x = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
-    const p1z = (this.keys.has('KeyS') ? 1 : 0) - (this.keys.has('KeyW') ? 1 : 0);
-    const p2x = (this.keys.has('ArrowRight') ? 1 : 0) - (this.keys.has('ArrowLeft') ? 1 : 0);
-    const p2z = (this.keys.has('ArrowDown') ? 1 : 0) - (this.keys.has('ArrowUp') ? 1 : 0);
-
-    return [
-      {
-        moveX: p1x,
-        moveZ: p1z,
-        sprint: this.keys.has('ShiftLeft'),
-        interact: this.keys.has('KeyE'),
-      },
-      {
-        moveX: p2x,
-        moveZ: p2z,
-        sprint: this.keys.has('ShiftRight'),
-        interact: this.keys.has('Enter'),
-      },
-    ];
-  }
-
-  dispose(): void {
-    window.removeEventListener('keydown', this.onKeyDown);
-    window.removeEventListener('keyup', this.onKeyUp);
-    window.removeEventListener('blur', this.onBlur);
-    this.keys.clear();
-  }
-}
-
 const INITIAL_PLAYERS: { x: number; z: number; yaw: number }[] = [
   { x: 0.0, z: -1.45, yaw: 0 },
   { x: 0.15, z: 1.45, yaw: Math.PI },
 ];
+
+const LIVE_PRNG_SEED = 421337;
+const REPLAY_SOURCE_LAST_LIVE = 'last_live';
+const REPLAY_SOURCE_LOADED = 'loaded_file';
+const SOLVER_SHORT: Record<SolverId, string> = {
+  DCD_MESH_BVH: 'M1',
+  SDF_LOCAL_OPT_XPBD: 'M2',
+  CCD_CA_TOI: 'M3',
+  IMPLICIT_SVSDF: 'M4',
+};
+
+/** Browser download of a text file (no server round trip). */
+function downloadText(filename: string, text: string): void {
+  const blob = new Blob([text], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function timestampSlug(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
 
 const DEFAULT_CONTROL_STATE: ControlState = {
   solverId: 'IMPLICIT_SVSDF',
@@ -192,6 +199,13 @@ export interface DebugAppHandle {
   rebuildRenderer: () => WebGLMemoryStats;
   getMemoryStats: () => WebGLMemoryStats;
   getState: () => Readonly<ControlState>;
+  /** Phase 4 */
+  toggleRecord: () => void;
+  toggleReplay: () => void;
+  setReplaySource: (id: string) => void;
+  loadRecordingText: (json: string) => void;
+  getLastRecording: () => InputRecording | null;
+  getTraceDigest: () => ReturnType<ReplayTraceRecorder['digest']>;
 }
 
 declare global {
@@ -207,7 +221,20 @@ class DoorCollisionApp {
   private renderer!: SplitScreenRenderer;
   private readonly probe: PresentationDebugProbe;
   private readonly autoDemo = new AutoDemoInputProvider();
-  private readonly keyboard = new Phase3KeyboardProvider();
+  private readonly live = new LiveInputSampler();
+
+  // Phase 4: record / replay
+  private recorder: InputRecorder | null = null;
+  private lastRecording: InputRecording | null = null;
+  private loadedRecording: InputRecording | null = null;
+  private loadedName = '';
+  private replaySourceId: string = CORE_SCENARIO_IDS[0];
+  private replayRecording: InputRecording | null = null;
+  private replay: ReplayInputSource | null = null;
+  private modeBeforeReplay: InputMode = 'auto_demo';
+  private trace!: ReplayTraceRecorder;
+  private statusAccumSec = 0;
+  private hadPad = false;
   private readonly controlPanel: ControlPanel;
   private readonly hud: HudMetrics;
 
@@ -243,7 +270,13 @@ class DoorCollisionApp {
         this.resetSimulation();
       },
       onVisualChange: (next) => {
+        const prevMode = this.state.inputMode;
         this.state = next;
+        if (next.inputMode !== prevMode) {
+          this.state.inputMode = prevMode;
+          this.setInputMode(next.inputMode);
+          return;
+        }
         this.applyVisualSettings();
       },
       onTogglePause: () => this.togglePause(),
@@ -252,7 +285,21 @@ class DoorCollisionApp {
       onRebuildRenderer: () => {
         this.rebuildRenderer();
       },
+      onToggleRecord: () => this.toggleRecord(),
+      onToggleReplay: () => this.toggleReplay(),
+      onReplaySourceChange: (id) => this.setReplaySource(id),
+      onLoadRecordingFile: (file) => {
+        file
+          .text()
+          .then((text) => this.loadRecordingText(text, file.name))
+          .catch((e: unknown) => this.controlPanel.setStatus(`Load failed: ${String(e)}`, 'error'));
+      },
+      onExportRecording: () => this.exportSelectedRecording(),
     });
+    // Panel callbacks fire on user changes only; the input-mode select routes through
+    // onVisualChange, so intercept mode switches there.
+    this.refreshReplaySources();
+    this.updateRecordReplayUi();
 
     this.hud = new HudMetrics(this.container);
 
@@ -289,6 +336,12 @@ class DoorCollisionApp {
       rebuildRenderer: () => this.rebuildRenderer(),
       getMemoryStats: () => this.renderer.getMemoryStats(),
       getState: () => ({ ...this.state }),
+      toggleRecord: () => this.toggleRecord(),
+      toggleReplay: () => this.toggleReplay(),
+      setReplaySource: (id) => this.setReplaySource(id),
+      loadRecordingText: (json) => this.loadRecordingText(json, 'devtools.json'),
+      getLastRecording: () => this.lastRecording,
+      getTraceDigest: () => this.trace.digest(),
     };
 
     this.lastRafMs = performance.now();
@@ -315,22 +368,51 @@ class DoorCollisionApp {
   }
 
   private resetSimulation(): void {
-    this.sim = new SimEngine({
-      tickRateHz: this.state.tickRateHz,
-      solverId: this.state.solverId,
-      blockingMode: this.state.blockingMode,
-      links: [
-        { rttMs: this.state.p1RttMs, jitterMs: this.state.p1JitterMs },
-        { rttMs: this.state.p2RttMs, jitterMs: this.state.p2JitterMs },
-      ],
-      prngSeed: 421337,
-      initialPlayers: INITIAL_PLAYERS.map((p) => ({ ...p })),
-      initialDoorAngle: 0,
-      door: {
-        omega: (this.state.doorOmegaDeg * Math.PI) / 180,
-        cooldownMs: this.state.cooldownMs,
-      },
-    });
+    if (this.state.inputMode === 'replay' && this.replayRecording) {
+      // Replay: initial poses, door angle and PRNG seed come from the recording;
+      // method / tick / network / door settings come from the panel (so the same
+      // recording can be replayed across M1-M4 and conditions). Restarts at frame 0.
+      this.sim = new SimEngine(
+        simConfigFromRecording(this.replayRecording, {
+          solverId: this.state.solverId,
+          tickRateHz: this.state.tickRateHz,
+          blockingMode: this.state.blockingMode,
+          links: [
+            { rttMs: this.state.p1RttMs, jitterMs: this.state.p1JitterMs },
+            { rttMs: this.state.p2RttMs, jitterMs: this.state.p2JitterMs },
+          ],
+          doorOmegaDeg: this.state.doorOmegaDeg,
+          cooldownMs: this.state.cooldownMs,
+        })
+      );
+      this.replay = new ReplayInputSource(this.replayRecording);
+      if (this.state.paused) {
+        this.state.paused = false;
+        this.controlPanel?.setState(this.state);
+      }
+    } else {
+      this.replay = null;
+      this.sim = new SimEngine({
+        tickRateHz: this.state.tickRateHz,
+        solverId: this.state.solverId,
+        blockingMode: this.state.blockingMode,
+        links: [
+          { rttMs: this.state.p1RttMs, jitterMs: this.state.p1JitterMs },
+          { rttMs: this.state.p2RttMs, jitterMs: this.state.p2JitterMs },
+        ],
+        prngSeed: LIVE_PRNG_SEED,
+        initialPlayers: INITIAL_PLAYERS.map((p) => ({ ...p })),
+        initialDoorAngle: 0,
+        door: {
+          omega: (this.state.doorOmegaDeg * Math.PI) / 180,
+          cooldownMs: this.state.cooldownMs,
+        },
+      });
+      // A recording always starts at frame 0 of a fresh sim; any reset or
+      // config change while recording restarts the take with the new config.
+      if (this.recorder) this.recorder = this.createRecorder();
+    }
+    this.trace = new ReplayTraceRecorder(this.sim);
     this.probe.setSolver(this.state.solverId);
     this.prevServerDoorAngle = this.sim.server.door.angle;
     this.lastSweepMin = this.sim.server.door.angle;
@@ -341,8 +423,242 @@ class DoorCollisionApp {
     this.lastCorrectionIdx = [0, 0];
     this.maxSpikeCm = [0, 0];
     this.simAccumSec = 0;
+    this.statusAccumSec = 1; // refresh the status line on the next frame
     this.renderer?.smoother.reset();
     this.hud?.resetHistory();
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 4: record / replay
+  // -------------------------------------------------------------------------
+
+  private createRecorder(): InputRecorder {
+    const [p1, p2] = INITIAL_PLAYERS;
+    return new InputRecorder({
+      scenarioId: `live_${timestampSlug()}`,
+      prngSeed: LIVE_PRNG_SEED,
+      initialState: {
+        p1: { x: p1.x, z: p1.z, yaw: p1.yaw },
+        p2: { x: p2.x, z: p2.z, yaw: p2.yaw },
+        doorAngleDeg: 0,
+      },
+      formatVersion: RECORDING_FORMAT_VERSION,
+      source: 'live',
+      description: `Live ${this.state.inputMode === 'live' ? '2-gamepad / keyboard' : 'auto-demo'} session`,
+      simConfig: {
+        tickRateHz: this.state.tickRateHz,
+        blockingMode: this.state.blockingMode,
+        doorOmegaDeg: this.state.doorOmegaDeg,
+        cooldownMs: this.state.cooldownMs,
+        links: [
+          { rttMs: this.state.p1RttMs, jitterMs: this.state.p1JitterMs },
+          { rttMs: this.state.p2RttMs, jitterMs: this.state.p2JitterMs },
+        ],
+        solverId: this.state.solverId,
+      },
+    });
+  }
+
+  private toggleRecord(): void {
+    if (this.recorder) {
+      this.stopRecording(true);
+      return;
+    }
+    if (this.state.inputMode === 'replay') {
+      this.controlPanel.setStatus('Stop the replay (P) before recording.', 'error');
+      return;
+    }
+    this.recorder = this.createRecorder();
+    this.resetSimulation(); // restarts the take at frame 0 of a fresh sim
+    this.updateRecordReplayUi();
+  }
+
+  private stopRecording(download: boolean): void {
+    const rec = this.recorder;
+    this.recorder = null;
+    if (!rec) return;
+    if (rec.frameCount === 0) {
+      this.controlPanel.setStatus('Recording discarded (0 frames).', 'error');
+      this.updateRecordReplayUi();
+      return;
+    }
+    this.lastRecording = rec.finish();
+    this.replaySourceId = REPLAY_SOURCE_LAST_LIVE;
+    this.refreshReplaySources();
+    const name = `${this.lastRecording.metadata.scenarioId}.json`;
+    if (download) downloadText(name, serializeRecording(this.lastRecording));
+    this.controlPanel.setStatus(
+      `Saved ${name}\n${this.lastRecording.frames.length} frames · ${this.lastRecording.metadata.durationSec.toFixed(2)} s — P to replay`,
+      'ok'
+    );
+    this.updateRecordReplayUi();
+  }
+
+  private recordingForSource(id: string): InputRecording | null {
+    if (id === REPLAY_SOURCE_LAST_LIVE) return this.lastRecording;
+    if (id === REPLAY_SOURCE_LOADED) return this.loadedRecording;
+    if ((CORE_SCENARIO_IDS as readonly string[]).includes(id)) return generateScenario(id as CoreScenarioId);
+    return null;
+  }
+
+  private refreshReplaySources(): void {
+    const options: ReplaySourceOption[] = [
+      {
+        value: REPLAY_SOURCE_LAST_LIVE,
+        label: this.lastRecording
+          ? `Last live take (${this.lastRecording.metadata.durationSec.toFixed(1)} s)`
+          : 'Last live take (none yet)',
+        disabled: !this.lastRecording,
+      },
+      ...CORE_SCENARIO_IDS.map((id) => ({ value: id, label: getScenario(id).title })),
+    ];
+    if (this.loadedRecording) {
+      options.push({ value: REPLAY_SOURCE_LOADED, label: `File: ${this.loadedName}` });
+    }
+    if (!options.some((o) => o.value === this.replaySourceId && !o.disabled)) {
+      this.replaySourceId = CORE_SCENARIO_IDS[0];
+    }
+    this.controlPanel.setReplaySources(options, this.replaySourceId);
+  }
+
+  private setReplaySource(id: string): void {
+    this.replaySourceId = id;
+    this.refreshReplaySources();
+    // Switching source while replaying restarts the replay with the new recording.
+    if (this.state.inputMode === 'replay') this.startReplay();
+  }
+
+  private loadRecordingText(text: string, name: string): void {
+    try {
+      this.loadedRecording = parseRecording(text);
+      this.loadedName = name;
+      this.replaySourceId = REPLAY_SOURCE_LOADED;
+      this.refreshReplaySources();
+      this.controlPanel.setStatus(
+        `Loaded ${name}: ${this.loadedRecording.metadata.scenarioId}, ${this.loadedRecording.frames.length} frames — P to replay`,
+        'ok'
+      );
+    } catch (e) {
+      this.controlPanel.setStatus(`Load failed: ${(e as Error).message}`, 'error');
+    }
+  }
+
+  private exportSelectedRecording(): void {
+    const rec = this.recordingForSource(this.replaySourceId);
+    if (!rec) {
+      this.controlPanel.setStatus('Nothing to export for this source.', 'error');
+      return;
+    }
+    downloadText(`${rec.metadata.scenarioId}.json`, serializeRecording(rec));
+  }
+
+  /** Applies a recording's nominal conditions to the panel before replaying it. */
+  private applyRecordingConditions(rec: InputRecording): void {
+    const c = recordingSimConfig(rec);
+    this.state.tickRateHz = c.tickRateHz;
+    this.state.blockingMode = c.blockingMode;
+    this.state.doorOmegaDeg = c.doorOmegaDeg;
+    this.state.cooldownMs = (c.cooldownMs === 0 ? 0 : 150) as 0 | 150;
+    this.state.p1RttMs = c.links[0].rttMs;
+    this.state.p1JitterMs = c.links[0].jitterMs;
+    this.state.p2RttMs = c.links[1].rttMs;
+    this.state.p2JitterMs = c.links[1].jitterMs;
+    const preset = NETWORK_PRESETS.find(
+      (p) =>
+        p.p1RttMs === c.links[0].rttMs &&
+        p.p1JitterMs === c.links[0].jitterMs &&
+        p.p2RttMs === c.links[1].rttMs &&
+        p.p2JitterMs === c.links[1].jitterMs
+    );
+    this.state.networkPreset = preset ? preset.id : 'custom';
+  }
+
+  private startReplay(): void {
+    const rec = this.recordingForSource(this.replaySourceId);
+    if (!rec) {
+      this.controlPanel.setStatus('No recording for this source yet (press R to record one).', 'error');
+      return;
+    }
+    if (this.recorder) this.stopRecording(true);
+    if (this.state.inputMode !== 'replay') this.modeBeforeReplay = this.state.inputMode;
+    this.replayRecording = rec;
+    this.state.inputMode = 'replay';
+    this.applyRecordingConditions(rec);
+    this.controlPanel.setState(this.state);
+    this.resetSimulation();
+    this.updateRecordReplayUi();
+  }
+
+  private stopReplay(): void {
+    this.replayRecording = null;
+    this.state.inputMode = this.modeBeforeReplay === 'replay' ? 'auto_demo' : this.modeBeforeReplay;
+    this.controlPanel.setState(this.state);
+    this.resetSimulation();
+    this.controlPanel.setStatus('Replay stopped.', 'info');
+    this.updateRecordReplayUi();
+  }
+
+  private toggleReplay(): void {
+    if (this.state.inputMode === 'replay') this.stopReplay();
+    else this.startReplay();
+  }
+
+  private setInputMode(mode: InputMode): void {
+    if (mode === this.state.inputMode) return;
+    if (mode === 'replay') {
+      this.startReplay();
+      this.controlPanel.setState(this.state); // reverts the select if the replay could not start
+      return;
+    }
+    if (this.state.inputMode === 'replay') {
+      this.modeBeforeReplay = mode;
+      this.stopReplay();
+      return;
+    }
+    this.state.inputMode = mode;
+    this.controlPanel.setState(this.state);
+    // Restart a running take so it never mixes two drivers.
+    if (this.recorder) this.resetSimulation();
+    this.updateRecordReplayUi();
+  }
+
+  private updateRecordReplayUi(): void {
+    this.controlPanel.setRecordReplayActive(Boolean(this.recorder), this.state.inputMode === 'replay');
+    this.statusAccumSec = 1;
+  }
+
+  /** ~5 Hz refresh of the record / replay status, pad list and trace digests. */
+  private refreshPhase4Status(dtSec: number): void {
+    this.statusAccumSec += dtSec;
+    if (this.statusAccumSec < 0.2) return;
+    this.statusAccumSec = 0;
+
+    const m = SOLVER_SHORT[this.state.solverId];
+    const t = (this.sim.frame / INPUT_RATE_HZ).toFixed(2);
+    if (this.recorder) {
+      this.controlPanel.setStatus(
+        `● REC ${this.recorder.durationSec.toFixed(2)} s · ${this.recorder.frameCount} frames · ${m}\nR to stop & save JSON`,
+        'rec'
+      );
+    } else if (this.state.inputMode === 'replay' && this.replay) {
+      const total = (this.replay.length / INPUT_RATE_HZ).toFixed(2);
+      const done = this.replay.isFinished(this.sim.frame);
+      this.controlPanel.setStatus(
+        `${done ? '■ DONE' : '▶ REPLAY'} ${this.replay.recording.metadata.scenarioId}\n${t} / ${total} s · ${m} · ${this.state.tickRateHz} Hz` +
+          (done ? '\n1-4: replay with another method' : ''),
+        done ? 'ok' : 'replay'
+      );
+    }
+
+    const pads = this.live.gamepads.assignment;
+    this.controlPanel.setPadInfo(
+      `Gamepads — P1: ${pads[0] === null ? 'keyboard (WASD+E, LShift)' : `pad #${pads[0]}`} · ` +
+        `P2: ${pads[1] === null ? 'keyboard (Arrows+Enter, RCtrl)' : `pad #${pads[1]}`}`
+    );
+    const d = this.trace.digest();
+    this.controlPanel.setTraceInfo(
+      `frames ${d.frames}  packets ${d.packetEvents}\ninput  #${d.inputHash}\njitter #${d.jitterHash}\nstate  #${d.stateHash}`
+    );
   }
 
   private togglePause(): void {
@@ -358,18 +674,48 @@ class DoorCollisionApp {
     }
   }
 
+  /** Returns the sanitised inputs of the next frame, or null when no frame should run. */
+  private nextInputs(): [PlayerInput, PlayerInput] | null {
+    if (this.state.inputMode === 'replay') {
+      if (!this.replay) return null;
+      if (this.replay.isFinished(this.sim.frame)) {
+        if (!this.state.paused) {
+          this.state.paused = true; // freeze on the final frame for M1-M4 comparison
+          this.controlPanel.setState(this.state);
+          this.statusAccumSec = 1;
+        }
+        return null;
+      }
+      return this.replay.inputsAt(this.sim.frame);
+    }
+
+    // Live: always poll so a newly connected pad is noticed even in auto-demo.
+    const live = this.live.sample();
+    const hasPad = live.pads[0].connected || live.pads[1].connected;
+    if (hasPad && !this.hadPad && this.state.inputMode === 'auto_demo') {
+      this.setInputMode('live'); // first pad plugged in: hand control to the players
+    }
+    this.hadPad = hasPad;
+    if (this.state.inputMode === 'live' && live.resetRequested) {
+      this.resetSimulation(); // B / Circle: back to the start poses (restarts a take)
+      return null;
+    }
+    const raw: [PlayerInput, PlayerInput] =
+      this.state.inputMode === 'live'
+        ? live.inputs
+        : this.autoDemo.sample(this.sim.frame, this.sim.server.players, this.sim.server.door.angle);
+    return [sanitizeInput(raw[0]), sanitizeInput(raw[1])];
+  }
+
   private stepSimulationFrame(): void {
-    const provider: InputProvider =
-      this.state.inputMode === 'auto_demo' ? this.autoDemo : this.keyboard;
-    const inputs = provider.sample(
-      this.sim.frame,
-      this.sim.server.players,
-      this.sim.server.door.angle
-    );
+    const inputs = this.nextInputs();
+    if (!inputs) return;
 
     const doorBefore = this.sim.server.door.angle;
     const playersBefore = this.sim.server.players.map(clonePlayerState);
     const rec = this.sim.step(inputs);
+    this.recorder?.record(rec.frame, inputs);
+    this.trace.afterStep(inputs, rec);
 
     // Update IK hand-reach envelope when interacting within 1.80 m of door center
     const dtFrame = 1 / INPUT_RATE_HZ;
@@ -429,6 +775,14 @@ class DoorCollisionApp {
       this.state.solverId = solverMap[e.code];
       this.controlPanel.setState(this.state);
       this.resetSimulation();
+      return;
+    }
+    if (e.code === 'KeyR' && !e.repeat) {
+      this.toggleRecord();
+      return;
+    }
+    if (e.code === 'KeyP' && !e.repeat) {
+      this.toggleReplay();
       return;
     }
     if (e.code === 'KeyG') {
@@ -568,6 +922,7 @@ class DoorCollisionApp {
       }
     }
 
+    this.refreshPhase4Status(clampedDtSec);
     this.renderFrame(rawDtMs, nowMs);
     this.rafId = requestAnimationFrame((t) => this.loop(t));
   }
@@ -575,7 +930,7 @@ class DoorCollisionApp {
   dispose(): void {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('keydown', this.onKeyDownBound);
-    this.keyboard.dispose();
+    this.live.dispose();
     this.controlPanel.dispose();
     this.hud.dispose();
     this.renderer.dispose();

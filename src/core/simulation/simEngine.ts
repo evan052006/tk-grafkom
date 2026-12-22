@@ -1,5 +1,5 @@
 import type { BlockingMode, SolverId } from '../solvers/solverInterface';
-import { type LinkConfig, VirtualNetwork } from '../network/virtualNetwork';
+import { type LinkConfig, type Packet, VirtualNetwork } from '../network/virtualNetwork';
 import { AuthoritativeServer, INPUT_RATE_HZ, type TickRateHz } from '../network/authoritativeServer';
 import { ClientPredictor } from '../network/clientPredictor';
 import type { InputPacket, Snapshot } from '../network/protocol';
@@ -166,4 +166,119 @@ export function percentile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   const rank = Math.min(sorted.length, Math.max(1, Math.ceil(q * sorted.length)));
   return sorted[rank - 1];
+}
+
+// ---------------------------------------------------------------------------
+// S6 — Multi-Door & Articulated Crowd (Section 5.2)
+// ---------------------------------------------------------------------------
+
+export interface CrowdAgentSpawn {
+  /** Cell-local root position (every cell is a copy of the Table 1 arena). */
+  x: number;
+  z: number;
+  yaw?: number;
+}
+
+export interface CrowdConfig {
+  tickRateHz: TickRateHz;
+  solverId: SolverId;
+  blockingMode: BlockingMode;
+  /** One articulated agent per dynamic door cell. */
+  agents: CrowdAgentSpawn[];
+  initialDoorAngles?: number[];
+  door?: Partial<DoorParams>;
+  /** Grid pitch between cell origins in metres (default 10.5 m: 10 m arena + 0.5 m gap). */
+  cellPitch?: number;
+}
+
+/**
+ * Server-only crowd orchestrator for S6: N door cells laid out on a square
+ * grid, each cell running its own AuthoritativeServer (door state machine +
+ * pluggable M1-M4 solver + 19-joint capsule rig) with a zero-latency uplink.
+ * Reusing AuthoritativeServer keeps the per-door physics identical to S1-S5;
+ * cells are independent, so cost scales with N and positions are reported in
+ * cell-local coordinates (world = local + cellOffset(i)).
+ */
+export class CrowdSimEngine {
+  readonly config: CrowdConfig;
+  readonly cells: AuthoritativeServer[];
+  readonly columns: number;
+  readonly cellPitch: number;
+  frame = 0;
+  private serverTicksDone = 0;
+  private readonly pending: Packet<InputPacket>[][];
+  private readonly seq: number[];
+
+  constructor(config: CrowdConfig) {
+    if (config.agents.length === 0) throw new Error('CrowdSimEngine: at least one agent is required');
+    if (INPUT_RATE_HZ % config.tickRateHz !== 0) {
+      throw new Error(`CrowdSimEngine: tick rate must divide ${INPUT_RATE_HZ} Hz`);
+    }
+    this.config = config;
+    this.columns = Math.ceil(Math.sqrt(config.agents.length));
+    this.cellPitch = config.cellPitch ?? 10.5;
+    this.cells = config.agents.map(
+      (a, i) =>
+        new AuthoritativeServer({
+          tickRateHz: config.tickRateHz,
+          solverId: config.solverId,
+          blockingMode: config.blockingMode,
+          door: config.door,
+          initialPlayers: [createPlayerState(a.x, a.z, a.yaw ?? 0)],
+          initialDoorAngle: config.initialDoorAngles?.[i] ?? 0,
+        })
+    );
+    this.pending = this.cells.map(() => []);
+    this.seq = this.cells.map(() => -1);
+  }
+
+  get count(): number {
+    return this.cells.length;
+  }
+
+  get timeMs(): number {
+    return (this.frame * 1000) / INPUT_RATE_HZ;
+  }
+
+  /** World-space origin of cell i on the square grid (centred on the world origin). */
+  cellOffset(i: number): { x: number; z: number } {
+    const col = i % this.columns;
+    const row = Math.floor(i / this.columns);
+    const half = (this.columns - 1) * 0.5;
+    return { x: (col - half) * this.cellPitch, z: (row - half) * this.cellPitch };
+  }
+
+  /** Advances one 60 Hz frame with one input per agent; returns true when the servers ticked. */
+  step(inputs: readonly PlayerInput[]): boolean {
+    if (inputs.length !== this.cells.length) {
+      throw new Error(`CrowdSimEngine: expected ${this.cells.length} inputs, got ${inputs.length}`);
+    }
+    const now = this.timeMs;
+    for (let i = 0; i < this.cells.length; i++) {
+      this.seq[i]++;
+      this.pending[i].push({
+        sendTimeMs: now,
+        arriveTimeMs: now,
+        payload: { clientId: 0, seq: this.seq[i], input: { ...inputs[i] } },
+      });
+    }
+    const ticksDue = Math.floor(((this.frame + 1) * this.config.tickRateHz) / INPUT_RATE_HZ);
+    let ticked = false;
+    while (this.serverTicksDone < ticksDue) {
+      for (let i = 0; i < this.cells.length; i++) {
+        const arrivals = this.pending[i].map((packet) => ({ clientId: 0, packet }));
+        this.pending[i].length = 0;
+        this.cells[i].runTick(now, arrivals);
+      }
+      this.serverTicksDone++;
+      ticked = true;
+    }
+    this.frame++;
+    return ticked;
+  }
+
+  /** Runs `frames` frames pulling inputs from a deterministic script. */
+  run(frames: number, script: (frame: number) => readonly PlayerInput[]): void {
+    for (let i = 0; i < frames; i++) this.step(script(this.frame));
+  }
 }

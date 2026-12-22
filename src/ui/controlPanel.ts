@@ -3,7 +3,16 @@ import type { TickRateHz } from '../core/network/authoritativeServer';
 import type { LayoutMode, ServerCameraMode } from '../render/splitScreenRenderer';
 
 export type NetworkPresetId = 'lan' | 'low' | 'high' | 'asymmetric' | 'custom';
-export type InputMode = 'auto_demo' | 'keyboard';
+/** auto_demo: Phase 3 showcase driver; live: Dual Gamepad + Keyboard fallback; replay: JSON playback. */
+export type InputMode = 'auto_demo' | 'live' | 'replay';
+
+export interface ReplaySourceOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export type StatusTone = 'info' | 'rec' | 'replay' | 'ok' | 'error';
 
 export interface NetworkPreset {
   id: Exclude<NetworkPresetId, 'custom'>;
@@ -62,6 +71,10 @@ export interface ControlPanelCallbacks {
   /** Optional Phase 4 seams (buttons stay disabled until Phase 4 attaches handlers). */
   onToggleRecord?: () => void;
   onToggleReplay?: () => void;
+  /** Phase 4: replay source picker, JSON import / export. */
+  onReplaySourceChange?: (value: string) => void;
+  onLoadRecordingFile?: (file: File) => void;
+  onExportRecording?: () => void;
 }
 
 const SOLVER_LABELS: Record<SolverId, string> = {
@@ -102,6 +115,13 @@ export class ControlPanel {
   private readonly layoutSelect: HTMLSelectElement;
   private readonly serverCamSelect: HTMLSelectElement;
   private readonly inputModeSelect: HTMLSelectElement;
+  private readonly recBtn: HTMLButtonElement;
+  private readonly repBtn: HTMLButtonElement;
+  private replaySourceSelect: HTMLSelectElement | null = null;
+  private statusEl: HTMLDivElement | null = null;
+  private traceEl: HTMLDivElement | null = null;
+  private padEl: HTMLDivElement | null = null;
+  private fileInput: HTMLInputElement | null = null;
 
   private state: ControlState;
   private collapsed = false;
@@ -368,7 +388,8 @@ export class ControlPanel {
       'Driver',
       [
         { value: 'auto_demo', label: 'Auto-Demo Showcase' },
-        { value: 'keyboard', label: 'Keyboard (WASD+E / Arrows+Ent)' },
+        { value: 'live', label: 'Live: 2 Gamepads + Keyboard' },
+        { value: 'replay', label: 'Replay JSON (P)' },
       ],
       this.state.inputMode,
       (v) => {
@@ -389,11 +410,13 @@ export class ControlPanel {
     btnGrid.append(this.pauseBtn, stepBtn, resetBtn, rebuildBtn);
     this.bodyEl.appendChild(btnGrid);
 
-    // Phase 4 Record / Replay hook slots
+    // Phase 4 Record / Replay
     const p4Row = document.createElement('div');
     p4Row.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px;';
     const recBtn = this.makeButton('Record (R)', () => callbacks.onToggleRecord?.());
     const repBtn = this.makeButton('Replay (P)', () => callbacks.onToggleReplay?.());
+    this.recBtn = recBtn;
+    this.repBtn = repBtn;
     if (!callbacks.onToggleRecord) {
       recBtn.disabled = true;
       recBtn.style.opacity = '0.45';
@@ -407,7 +430,109 @@ export class ControlPanel {
     p4Row.append(recBtn, repBtn);
     this.bodyEl.appendChild(p4Row);
 
+    if (callbacks.onReplaySourceChange) {
+      const onSource = callbacks.onReplaySourceChange;
+      this.replaySourceSelect = this.addSelect('Replay Source', [], '', (v) => onSource(v));
+    }
+
+    if (callbacks.onLoadRecordingFile || callbacks.onExportRecording) {
+      const ioRow = document.createElement('div');
+      ioRow.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:5px;';
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = '.json,application/json';
+      fileInput.style.display = 'none';
+      fileInput.addEventListener('change', () => {
+        const file = fileInput.files?.[0];
+        if (file) callbacks.onLoadRecordingFile?.(file);
+        fileInput.value = '';
+      });
+      this.fileInput = fileInput;
+      const loadBtn = this.makeButton('Load JSON…', () => fileInput.click());
+      const exportBtn = this.makeButton('Export JSON', () => callbacks.onExportRecording?.());
+      loadBtn.title = 'Load a recording (Listing 4 schema) as the replay source';
+      exportBtn.title = 'Download the selected replay source as JSON';
+      if (!callbacks.onLoadRecordingFile) loadBtn.disabled = true;
+      if (!callbacks.onExportRecording) exportBtn.disabled = true;
+      ioRow.append(loadBtn, exportBtn, fileInput);
+      this.bodyEl.appendChild(ioRow);
+    }
+
+    if (callbacks.onToggleRecord || callbacks.onToggleReplay) {
+      this.statusEl = document.createElement('div');
+      this.statusEl.style.cssText = `
+        padding:5px 7px;
+        border-radius:4px;
+        background:rgba(2,6,23,0.65);
+        font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+        font-size:10.5px;
+        line-height:1.35;
+        white-space:pre-wrap;
+        word-break:break-word;
+      `;
+      this.padEl = document.createElement('div');
+      this.padEl.style.cssText = 'font-size:10px;color:#94a3b8;line-height:1.35;';
+      this.traceEl = document.createElement('div');
+      this.traceEl.style.cssText = `
+        font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+        font-size:9.5px;
+        color:#94a3b8;
+        line-height:1.35;
+        white-space:pre;
+      `;
+      this.traceEl.title = 'Live trace digests: input & jitter must match across M1-M4 for the same recording';
+      this.bodyEl.append(this.statusEl, this.padEl, this.traceEl);
+      this.setStatus('Idle — R: record · P: replay', 'info');
+    }
+
     container.appendChild(this.root);
+  }
+
+  /** Phase 4: replaces the replay source options and selects one. */
+  setReplaySources(options: readonly ReplaySourceOption[], selected: string): void {
+    const sel = this.replaySourceSelect;
+    if (!sel) return;
+    sel.replaceChildren();
+    for (const opt of options) {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      o.disabled = Boolean(opt.disabled);
+      sel.appendChild(o);
+    }
+    sel.value = selected;
+  }
+
+  /** Phase 4: record / replay status line. */
+  setStatus(text: string, tone: StatusTone = 'info'): void {
+    if (!this.statusEl) return;
+    const colors: Record<StatusTone, string> = {
+      info: '#cbd5e1',
+      rec: '#f87171',
+      replay: '#38bdf8',
+      ok: '#4ade80',
+      error: '#fbbf24',
+    };
+    this.statusEl.textContent = text;
+    this.statusEl.style.color = colors[tone];
+  }
+
+  /** Phase 4: connected gamepad summary. */
+  setPadInfo(text: string): void {
+    if (this.padEl) this.padEl.textContent = text;
+  }
+
+  /** Phase 4: live input / jitter / state digests. */
+  setTraceInfo(text: string): void {
+    if (this.traceEl) this.traceEl.textContent = text;
+  }
+
+  /** Phase 4: button labels reflecting record / replay activity. */
+  setRecordReplayActive(recording: boolean, replaying: boolean): void {
+    this.recBtn.textContent = recording ? '■ Stop Rec (R)' : 'Record (R)';
+    this.recBtn.style.borderColor = recording ? '#f87171' : 'rgba(148,163,184,0.32)';
+    this.repBtn.textContent = replaying ? '■ Stop Replay (P)' : 'Replay (P)';
+    this.repBtn.style.borderColor = replaying ? '#38bdf8' : 'rgba(148,163,184,0.32)';
   }
 
   /** Syncs UI inputs after hotkey or programmatic state changes. */
@@ -577,6 +702,7 @@ export class ControlPanel {
   }
 
   dispose(): void {
+    this.fileInput?.remove();
     this.root.remove();
   }
 }
