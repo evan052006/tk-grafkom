@@ -195,6 +195,8 @@ export interface CrowdConfig {
   /** Grid pitch between cell origins in metres (default 10.5 m: 10 m arena + 0.5 m gap). */
   cellPitch?: number;
   doorGeometry?: DoorGeometryConfig;
+  /** M1 mesh tessellation scale for every cell (Section 7.3 #7). */
+  meshDetailScale?: number;
 }
 
 /**
@@ -233,6 +235,7 @@ export class CrowdSimEngine {
           initialPlayers: [createPlayerState(a.x, a.z, a.yaw ?? 0)],
           initialDoorAngle: config.initialDoorAngles?.[i] ?? 0,
           doorGeometry: config.doorGeometry,
+          meshDetailScale: config.meshDetailScale,
         })
     );
     this.pending = this.cells.map(() => []);

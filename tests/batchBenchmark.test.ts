@@ -50,6 +50,7 @@ describe('Batch matrix (Section 5.4)', () => {
     expect(count('variant')).toBe(20);
     expect(count('ablation_rho')).toBe(12);
     expect(count('rq1_stress')).toBe(16);
+    expect(count('s6_mesh5k')).toBe(4);
     const stress = all.filter((r) => r.group === 'rq1_stress');
     expect(new Set(stress.map((r) => r.tickRateHz))).toEqual(new Set([60, 30, 20, 10]));
     expect(stress.every((r) => r.doorOmegaDeg === 360 && r.scenario === 'S1')).toBe(true);
@@ -71,6 +72,16 @@ describe('Batch matrix (Section 5.4)', () => {
     );
   });
 
+  test('the S6 mesh variant refines M1 to ~5,000 triangles (Section 7.3 #7)', () => {
+    const r = executeRun(all.find((x) => x.runId === 's6_mesh5k_N1_M1')!, { timing: QUICK_TIMING, logTicks: false });
+    const row = summaryRow(r, 421337);
+    expect(row.mesh_triangles as number).toBeGreaterThan(4500);
+    expect(row.mesh_triangles as number).toBeLessThanOrEqual(5000);
+    const std = executeRun(all.find((x) => x.runId === 's6_N1_M1')!, { timing: QUICK_TIMING, logTicks: false });
+    expect(summaryRow(std, 421337).mesh_triangles as number).toBeGreaterThan(400);
+    expect(summaryRow(std, 421337).mesh_triangles as number).toBeLessThan(2400);
+  });
+
   test('one replay run and one S6 run produce complete, finite CSV rows', () => {
     const pick = (id: string) => all.find((r) => r.runId === id)!;
     for (const spec of [pick('core_S2_M4_10Hz_Asymmetric'), pick('s6_N10_M1'), pick('ablation_rho_S4_rho0_M2')]) {
@@ -79,7 +90,7 @@ describe('Batch matrix (Section 5.4)', () => {
       expect(() => toCsv([row])).not.toThrow();
       expect(row.solve_time_mean_us as number).toBeGreaterThan(0);
       expect(row.server_ticks as number).toBeGreaterThan(0);
-      if (spec.group !== 's6') {
+      if (spec.crowdN === 0) {
         expect(r.tickRows.length).toBe(row.server_ticks);
         expect(() => toCsv(tickLogRows(r))).not.toThrow();
       } else {

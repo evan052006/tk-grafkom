@@ -178,7 +178,7 @@ def fig3_tick_and_latency(core: pd.DataFrame, stress: pd.DataFrame, res: Path, o
     save(fig, out, "fig3_tick_rate_latency")
 
 
-def fig4_scalability_and_ablation(s6: pd.DataFrame, abl: pd.DataFrame, res: Path, out: Path) -> None:
+def fig4_scalability_and_ablation(s6: pd.DataFrame, abl: pd.DataFrame, res: Path, out: Path, s6_5k: pd.DataFrame | None = None) -> None:
     """Fig. 4: S6 scalability (time & memory vs N) + corner-radius rho ablation."""
     panels = (1 if not s6.empty else 0) * 2 + (1 if not abl.empty else 0)
     if panels == 0:
@@ -188,9 +188,12 @@ def fig4_scalability_and_ablation(s6: pd.DataFrame, abl: pd.DataFrame, res: Path
     axes = np.atleast_1d(axes)
     i = 0
     if not s6.empty:
-        sc = s6[
+        sc_all = pd.concat([s6, s6_5k]) if s6_5k is not None and not s6_5k.empty else s6
+        sc = sc_all[
             [
+                "group",
                 "method_short",
+                "mesh_triangles",
                 "crowd_n",
                 "solve_time_per_tick_us",
                 "solve_time_p99_us",
@@ -199,7 +202,7 @@ def fig4_scalability_and_ablation(s6: pd.DataFrame, abl: pd.DataFrame, res: Path
                 "memory_structural_bytes",
                 "solve_calls_per_tick",
             ]
-        ].sort_values(["method_short", "crowd_n"])
+        ].sort_values(["group", "method_short", "crowd_n"])
         sc.to_csv(res / "s6_scalability.csv", index=False)
         print(f"  table   {res / 's6_scalability.csv'}")
         for col, title, ylabel in (
@@ -208,18 +211,24 @@ def fig4_scalability_and_ablation(s6: pd.DataFrame, abl: pd.DataFrame, res: Path
         ):
             ax = axes[i]
             for m in METHODS:
-                d = sc[sc.method_short == m]
+                d = sc[(sc.method_short == m) & (sc.group == "s6")]
                 if d.empty:
                     continue
                 y = d[col].clip(lower=1)
                 ax.plot(d.crowd_n, y, marker=MARKERS[m], color=COLORS[m], label=METHOD_LABEL[m], lw=1.3, ms=4)
+            hd = sc[sc.group == "s6_mesh5k"]
+            if not hd.empty:
+                tris = int(hd.mesh_triangles.iloc[0])
+                ax.plot(hd.crowd_n, hd[col].clip(lower=1), marker="o", mfc="white", color=COLORS["M1"], ls="--",
+                        lw=1.1, ms=4, label=f"M1, {tris:,}-tri mesh")
             ax.set_xscale("log")
             ax.set_yscale("log")
             ax.set_xlabel("N (doors = articulated agents)")
             ax.set_ylabel(ylabel)
             ax.set_title(title)
             i += 1
-        axes[0].legend(loc="upper left", frameon=False)
+        h, lab = axes[0].get_legend_handles_labels()
+        fig.legend(h, lab, loc="lower center", ncol=len(lab), frameon=False, fontsize=6, bbox_to_anchor=(0.5, -0.06))
     if not abl.empty:
         rho = (
             abl.groupby(["method_short", "corner_radius_m"])
@@ -569,7 +578,7 @@ def main() -> int:
         fig_solve_time(core, out)
         fig_heatmap(core, out)
         table1(core, res)
-    fig4_scalability_and_ablation(s6, abl, res, out)
+    fig4_scalability_and_ablation(s6, abl, res, out, df[df.group == "s6_mesh5k"])
     fig_hard_block(var, out)
     fig_frame_time(res, out)
     overview = method_overview(core, res) if not core.empty else pd.DataFrame()

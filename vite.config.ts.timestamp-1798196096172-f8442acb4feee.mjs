@@ -1,0 +1,9 @@
+import "node:module";
+import { defineConfig } from "vitest/config";
+var vite_config_default = defineConfig({ test: {
+	include: ["tests/**/*.test.ts"],
+	environment: "node"
+} });
+export { vite_config_default as default };
+
+//# sourceMappingURL=data:application/json;charset=utf-8;base64,eyJ2ZXJzaW9uIjozLCJmaWxlIjoidml0ZS5jb25maWcuanMiLCJuYW1lcyI6W10sInNvdXJjZXMiOlsiL3Nlc3Npb25zL3Jjdy0wMWNpZDZ6eXl6bXdtNzRuZGw3dXFwZXAvbW50L3RrLWdyYWZrb20vdml0ZS5jb25maWcudHMiXSwic291cmNlc0NvbnRlbnQiOlsiaW1wb3J0IHsgZGVmaW5lQ29uZmlnIH0gZnJvbSAndml0ZXN0L2NvbmZpZyc7XHJcblxyXG5leHBvcnQgZGVmYXVsdCBkZWZpbmVDb25maWcoe1xyXG4gIHRlc3Q6IHtcclxuICAgIGluY2x1ZGU6IFsndGVzdHMvKiovKi50ZXN0LnRzJ10sXHJcbiAgICBlbnZpcm9ubWVudDogJ25vZGUnLFxyXG4gIH0sXHJcbn0pO1xyXG4iXSwibWFwcGluZ3MiOiI7O0FBRUEsSUFBQSxzQkFBZSxhQUFhLEVBQzFCLE1BQU07Q0FDSixTQUFTLENBQUMsb0JBQW9CO0NBQzlCLGFBQWE7QUFDZixFQUNGLENBQUMifQ==

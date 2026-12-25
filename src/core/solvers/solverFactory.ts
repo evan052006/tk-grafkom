@@ -12,14 +12,20 @@ export const SOLVER_IDS: readonly SolverId[] = Object.freeze([
   'IMPLICIT_SVSDF',
 ]);
 
+export interface SolverOptions {
+  /** M1 only: tessellation scale of the composite door mesh (1 = ~1,450 triangles, 1.85 = ~4,900). */
+  meshDetailScale?: number;
+}
+
 /** Builds a fresh, independent instance of the requested M1-M4 solver. */
 export function createSolver(
   id: SolverId,
-  config: DoorGeometryConfig = DEFAULT_DOOR_CONFIG
+  config: DoorGeometryConfig = DEFAULT_DOOR_CONFIG,
+  options: SolverOptions = {}
 ): ICollisionSolver3D {
   switch (id) {
     case 'DCD_MESH_BVH':
-      return new DcdMeshBvhSolver(config);
+      return new DcdMeshBvhSolver(config, options.meshDetailScale ?? 1);
     case 'SDF_LOCAL_OPT_XPBD':
       return new SdfLocalOptXpbdSolver({ doorConfig: config });
     case 'CCD_CA_TOI':

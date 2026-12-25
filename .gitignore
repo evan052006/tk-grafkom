@@ -4,3 +4,5 @@ dist/
 results/tick_log.csv
 results/quick/
 __pycache__/
+# Technical report is kept outside the repo
+report/

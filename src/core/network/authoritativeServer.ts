@@ -33,6 +33,8 @@ export interface ServerConfig {
   initialDoorAngle?: number;
   /** Door geometry for solvers and interaction (default: Table 1, rho = 0.01 m). */
   doorGeometry?: DoorGeometryConfig;
+  /** M1 mesh tessellation scale (Section 7.3 #7: up to ~5,000 triangles in S6). */
+  meshDetailScale?: number;
 }
 
 export interface ServerTickEvents {
@@ -74,7 +76,7 @@ export class AuthoritativeServer {
     this.tickRateHz = config.tickRateHz;
     this.dtServer = 1 / config.tickRateHz;
     this.doorGeometry = config.doorGeometry ?? DEFAULT_DOOR_CONFIG;
-    this.solver = createSolver(config.solverId, this.doorGeometry);
+    this.solver = createSolver(config.solverId, this.doorGeometry, { meshDetailScale: config.meshDetailScale });
     this.blockingMode = config.blockingMode;
     this.doorParams = { ...DEFAULT_DOOR_PARAMS, ...config.door };
     this.players = config.initialPlayers.map(clonePlayerState);

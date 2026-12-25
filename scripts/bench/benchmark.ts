@@ -8,6 +8,7 @@
  *   variant  S1 omega/blocking variants + S3 0 ms cooldown (Section 5.2)  =  20 runs
  *   ablation corner radius rho in {0, 0.01, 0.03} on S4 x 4 methods       =  12 runs
  *   rq1_stress S1 at omega = 360 deg/s x 4 tick rates x 4 methods (RQ1)    =  16 runs
+ *   s6_mesh5k  S6 with the M1 mesh refined to ~4,900 triangles (7.3 #7)     =   4 runs
  *
  * Deterministic metrics come from src/core/telemetry/metricsCollector.ts;
  * this file adds the machine-dependent ones: solve() time measured with
@@ -68,8 +69,10 @@ export const CORE_GROUPS: readonly ScenarioGroup[] = ['S1', 'S2', 'S3', 'S4', 'S
 export const S6_SIZES = [1, 10, 50, 200] as const;
 export const RHO_VALUES = [0, 0.01, 0.03] as const;
 
-export type RunGroup = 'core' | 's6' | 'variant' | 'ablation_rho' | 'rq1_stress';
-export const ALL_GROUPS: readonly RunGroup[] = ['core', 's6', 'variant', 'ablation_rho', 'rq1_stress'];
+export type RunGroup = 'core' | 's6' | 'variant' | 'ablation_rho' | 'rq1_stress' | 's6_mesh5k';
+export const ALL_GROUPS: readonly RunGroup[] = ['core', 's6', 'variant', 'ablation_rho', 'rq1_stress', 's6_mesh5k'];
+/** M1 tessellation scale for the high-detail S6 variant (~4,900 triangles vs ~1,450 standard). */
+export const MESH_5K_DETAIL_SCALE = 1.85;
 
 export interface RunSpec {
   runId: string;
@@ -88,6 +91,8 @@ export interface RunSpec {
   cornerRadius: number;
   crowdN: number;
   variant: string;
+  /** M1 mesh tessellation scale (1 = standard ~1,450 triangles). */
+  meshDetailScale: number;
 }
 
 export interface TimingOptions {
@@ -135,6 +140,7 @@ function coreSpec(
     cornerRadius: DEFAULT_DOOR_CONFIG.cornerRadius,
     crowdN: 0,
     variant: 'nominal',
+    meshDetailScale: 1,
   };
 }
 
@@ -156,6 +162,7 @@ function nominalSpec(id: CoreScenarioId, method: SolverId, group: RunGroup, vari
     cornerRadius: DEFAULT_DOOR_CONFIG.cornerRadius,
     crowdN: 0,
     variant,
+    meshDetailScale: 1,
     ...over,
   };
   base.runId = `${group}_${def.group}_${variant}_${METHOD_SHORT[method]}`;
@@ -170,25 +177,28 @@ export function buildRunMatrix(groups: readonly RunGroup[] = ALL_GROUPS): RunSpe
       for (const hz of TICK_RATES)
         for (const net of NETWORK_NAMES) for (const m of SOLVER_IDS) runs.push(coreSpec(g, m, hz, net));
   }
+  const crowdSpec = (n: number, m: SolverId, group: RunGroup, detail: number): RunSpec => ({
+    runId: group === 's6' ? `s6_N${n}_${METHOD_SHORT[m]}` : `${group}_N${n}_${METHOD_SHORT[m]}`,
+    group,
+    scenario: 'S6',
+    recordings: [],
+    method: m,
+    tickRateHz: 20,
+    network: 'LAN',
+    links: NETWORK_CONDITIONS.LAN.map((l) => ({ ...l })) as [LinkConfig, LinkConfig],
+    doorOmegaDeg: 180,
+    blockingMode: 'PUSH_PLAYER',
+    cooldownMs: 150,
+    cornerRadius: DEFAULT_DOOR_CONFIG.cornerRadius,
+    crowdN: n,
+    variant: detail === 1 ? 'nominal' : 'mesh5k',
+    meshDetailScale: detail,
+  });
   if (groups.includes('s6')) {
-    for (const n of S6_SIZES)
-      for (const m of SOLVER_IDS)
-        runs.push({
-          runId: `s6_N${n}_${METHOD_SHORT[m]}`,
-          group: 's6',
-          scenario: 'S6',
-          recordings: [],
-          method: m,
-          tickRateHz: 20,
-          network: 'LAN',
-          links: NETWORK_CONDITIONS.LAN.map((l) => ({ ...l })) as [LinkConfig, LinkConfig],
-          doorOmegaDeg: 180,
-          blockingMode: 'PUSH_PLAYER',
-          cooldownMs: 150,
-          cornerRadius: DEFAULT_DOOR_CONFIG.cornerRadius,
-          crowdN: n,
-          variant: 'nominal',
-        });
+    for (const n of S6_SIZES) for (const m of SOLVER_IDS) runs.push(crowdSpec(n, m, 's6', 1));
+  }
+  if (groups.includes('s6_mesh5k')) {
+    for (const n of S6_SIZES) runs.push(crowdSpec(n, 'DCD_MESH_BVH', 's6_mesh5k', MESH_5K_DETAIL_SCALE));
   }
   if (groups.includes('variant')) {
     for (const v of getScenario('S1_door_slam').variants)
@@ -365,7 +375,7 @@ function settledHeap(): number {
   return memoryUsage().heapUsed;
 }
 
-const footprintCache = new Map<string, { heap: number; structural: number }>();
+const footprintCache = new Map<string, { heap: number; structural: number; triangles: number }>();
 
 /**
  * Per-instance memory of a solver: retained heap measured with --expose-gc
@@ -373,22 +383,30 @@ const footprintCache = new Map<string, { heap: number; structural: number }>();
  * acceleration data (M1: triangles + SAH-BVH nodes; M2-M4 are analytic SDFs
  * with no per-door acceleration structure).
  */
-export function solverFootprint(method: SolverId, geometry: DoorGeometryConfig): { heap: number; structural: number } {
-  const key = `${method}:${geometry.cornerRadius}`;
+export function solverFootprint(
+  method: SolverId,
+  geometry: DoorGeometryConfig,
+  meshDetailScale = 1
+): { heap: number; structural: number; triangles: number } {
+  const key = `${method}:${geometry.cornerRadius}:${meshDetailScale}`;
   const hit = footprintCache.get(key);
   if (hit) return hit;
-  const probe = createSolver(method, geometry) as ICollisionSolver3D & { estimateMemoryBytes?: () => number };
+  const probe = createSolver(method, geometry, { meshDetailScale }) as ICollisionSolver3D & {
+    estimateMemoryBytes?: () => number;
+    getTriangleCount?: () => number;
+  };
   const structural = probe.estimateMemoryBytes?.() ?? 0;
+  const triangles = probe.getTriangleCount?.() ?? 0;
   let heap = structural;
   if (hasExposedGc()) {
     const n = 8;
     const h0 = settledHeap();
-    const keep = Array.from({ length: n }, () => createSolver(method, geometry));
+    const keep = Array.from({ length: n }, () => createSolver(method, geometry, { meshDetailScale }));
     const h1 = settledHeap();
     heap = Math.max(0, (h1 - h0) / n);
     if (keep.length !== n) throw new Error('unreachable');
   }
-  const out = { heap, structural };
+  const out = { heap, structural, triangles };
   footprintCache.set(key, out);
   return out;
 }
@@ -460,6 +478,7 @@ function runReplaySpec(spec: RunSpec, opts: RunOptions): RunResult {
     extra: {
       memory_footprint_bytes: fp.heap,
       memory_structural_bytes: fp.structural,
+      mesh_triangles: fp.triangles,
       tick_wall_mean_us: 0,
       tick_wall_p95_us: 0,
     },
@@ -483,6 +502,7 @@ function runCrowdSpec(spec: RunSpec, opts: RunOptions): RunResult {
     initialDoorAngles: sc.initialDoorAngles,
     door: { omega: (spec.doorOmegaDeg * Math.PI) / 180, cooldownMs: spec.cooldownMs },
     doorGeometry: geometry,
+    meshDetailScale: spec.meshDetailScale,
   });
   const memoryBytes = Math.max(0, settledHeap() - h0);
 
@@ -558,7 +578,8 @@ function runCrowdSpec(spec: RunSpec, opts: RunOptions): RunResult {
     timing,
     extra: {
       memory_footprint_bytes: memoryBytes,
-      memory_structural_bytes: solverFootprint(spec.method, geometry).structural * spec.crowdN,
+      memory_structural_bytes: solverFootprint(spec.method, geometry, spec.meshDetailScale).structural * spec.crowdN,
+      mesh_triangles: solverFootprint(spec.method, geometry, spec.meshDetailScale).triangles,
       tick_wall_mean_us: avg(wallPerTickUs),
       tick_wall_p95_us: percentile(sorted(wallPerTickUs), 0.95),
       crowd_contact_calls: contactCount,
@@ -569,7 +590,7 @@ function runCrowdSpec(spec: RunSpec, opts: RunOptions): RunResult {
 }
 
 export function executeRun(spec: RunSpec, opts: RunOptions): RunResult {
-  return spec.group === 's6' ? runCrowdSpec(spec, opts) : runReplaySpec(spec, opts);
+  return spec.crowdN > 0 ? runCrowdSpec(spec, opts) : runReplaySpec(spec, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +615,7 @@ export const SUMMARY_KEY_COLUMNS = [
   'cooldown_ms',
   'corner_radius_m',
   'crowd_n',
+  'mesh_detail_scale',
   'prng_seed',
 ] as const;
 
@@ -617,6 +639,8 @@ export function summaryRow(r: RunResult, prngSeed: number): CsvRow {
     cooldown_ms: s.cooldownMs,
     corner_radius_m: s.cornerRadius,
     crowd_n: s.crowdN,
+    mesh_detail_scale: s.meshDetailScale,
+    mesh_triangles: r.extra.mesh_triangles,
     prng_seed: prngSeed,
     ...r.metrics,
     ...r.timing,
